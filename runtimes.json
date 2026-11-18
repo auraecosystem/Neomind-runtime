@@ -1,24 +1,24 @@
 {
  "schema": 1,
- "recommended": "b12024",
+ "recommended": "b12359",
  "recommended_by_platform": {
   "linux/aarch64": "b11609"
  },
  "variants": {
   "jetson": {
-   "tag": "b12024",
-   "asset": "llama-server-b12024-linux-aarch64-jetson.tar.gz",
-   "sha256": "bc7c089182c4edf1c36a7ff43c64386ba6e8dc60cd4c10098117a8da2c81c618"
+   "tag": "b12359",
+   "asset": "llama-server-b12359-linux-aarch64-jetson.tar.gz",
+   "sha256": "8dfc22cdb2defe94928567cd09442580ce5a9442782c42d603501cb66d5fe4dd"
   },
   "linux-cuda": {
-   "tag": "b12024",
-   "asset": "llama-server-b12024-linux-x64-cuda.tar.gz",
-   "sha256": "e93a154585077e27e7a54e130e24147315a04bef020f89f03dd523c238c5c0b4"
+   "tag": "b12359",
+   "asset": "llama-server-b12359-linux-x64-cuda.tar.gz",
+   "sha256": "f5a7b8b5e5d31664cbc799b2ffbfcddc7bf1ef2a4f142da192da7fb6a2c7d7d5"
   }
  },
  "notes": {
-  "zh": "全平台对齐 llama.cpp b12024（b11960 的 Metal 着色器在部分 macOS 上编译失败）。Jetson 与 Linux x64 CUDA 的 b12024 自托管资产已于 2026-11-01 真机冒烟通过（Orin sm_87 层全量 offload、Tesla T4 CUDA0 推理，SHA 校验一致）。linux/aarch64 仍留 b11609（官方 arm64 包 glibc 2.38 基座）。",
-  "en": "All platforms aligned on llama.cpp b12024 (b11960's Metal shaders fail to compile on some macOS versions). The Jetson and Linux x64 CUDA b12024 self-hosted assets passed on-device smoke tests on 2026-11-01 (Orin sm_87 full layer offload; Tesla T4 CUDA0 inference; SHA-verified). linux/aarch64 holds at b11609 (glibc 2.38 base)."
+  "zh": "全平台对齐 llama.cpp b12359（官方 v1.0.0 对应的 nightly tag）。Jetson 与 Linux x64 CUDA 的 b12359 自托管资产已于 2026-11-18 真机冒烟通过（NG4520/Orin sm_87 全量 offload 生成 46.9 tok/s、Tesla T4 CUDA0 生成 93.6 tok/s，均 SHA 校验一致）；官方 ubuntu-x64 与 macos-arm64 资产已分别在 Ubuntu 22.04 底线机与 macOS arm64 上 exec 验证通过。linux/aarch64 仍留 b11609（官方 arm64 包 glibc 2.38 基座）。",
+  "en": "All platforms aligned on llama.cpp b12359 (the nightly tag matching official v1.0.0). The Jetson and Linux x64 CUDA b12359 self-hosted assets passed on-device smoke tests on 2026-11-18 (NG4520/Orin sm_87 full offload at 46.9 tok/s; Tesla T4 CUDA0 at 93.6 tok/s; SHA-verified). The official ubuntu-x64 and macos-arm64 assets were exec-checked on an Ubuntu 22.04 floor host and macOS arm64 respectively. linux/aarch64 holds at b11609 (glibc 2.38 base)."
  },
  "min_platform": "0.0.1"
 }
