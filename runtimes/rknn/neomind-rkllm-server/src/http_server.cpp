@@ -693,6 +693,36 @@ void HttpServer::handle_client(int client_fd) {
       popts.enable_thinking = truthy(extra["enable_thinking"], popts.enable_thinking);
     }
 
+    bool budget_explicit = false;
+    int raw_budget = 0;
+    auto parse_budget = [&](const nlohmann::json& obj) {
+      if (obj.contains("thinking_budget") && obj["thinking_budget"].is_number_integer()) {
+        raw_budget = obj["thinking_budget"].get<int>();
+        budget_explicit = true;
+      }
+      if (obj.contains("reasoning_budget") && obj["reasoning_budget"].is_number_integer()) {
+        raw_budget = obj["reasoning_budget"].get<int>();
+        budget_explicit = true;
+      }
+    };
+    if (j.contains("chat_template_kwargs") && j["chat_template_kwargs"].is_object()) {
+      parse_budget(j["chat_template_kwargs"]);
+    }
+    parse_budget(j);
+    parse_budget(extra);
+
+    int resolved_thinking_budget = cfg_.default_thinking_budget;
+    if (budget_explicit) {
+      if (raw_budget == 0) {
+        popts.enable_thinking = false;
+        resolved_thinking_budget = 0;
+      } else if (raw_budget < 0) {
+        resolved_thinking_budget = 0;
+      } else {
+        resolved_thinking_budget = raw_budget;
+      }
+    }
+
     if (j.contains("response_format") && j["response_format"].is_object()) {
       const auto& rf = j["response_format"];
       if (rf.contains("type") && rf["type"].is_string()) {
@@ -796,7 +826,7 @@ void HttpServer::handle_client(int client_fd) {
     greq.repeat_penalty = cfg_.default_repeat_penalty;
     greq.freq_penalty = cfg_.default_freq_penalty;
     greq.pres_penalty = cfg_.default_pres_penalty;
-    greq.thinking_budget = cfg_.default_thinking_budget;
+    greq.thinking_budget = resolved_thinking_budget;
 
     auto get_float = [&](const nlohmann::json& obj, const char* k, float& dst) {
       if (obj.contains(k) && obj[k].is_number()) dst = obj[k].get<float>();
@@ -824,27 +854,6 @@ void HttpServer::handle_client(int client_fd) {
       if (v > 0) greq.max_new_tokens = v;
     }
 
-    if (j.contains("chat_template_kwargs") && j["chat_template_kwargs"].is_object()) {
-      const auto& k = j["chat_template_kwargs"];
-      if (k.contains("thinking_budget") && k["thinking_budget"].is_number_integer()) {
-        greq.thinking_budget = std::max(0, k["thinking_budget"].get<int>());
-      }
-      if (k.contains("reasoning_budget") && k["reasoning_budget"].is_number_integer()) {
-        greq.thinking_budget = std::max(0, k["reasoning_budget"].get<int>());
-      }
-    }
-    if (j.contains("thinking_budget") && j["thinking_budget"].is_number_integer()) {
-      greq.thinking_budget = std::max(0, j["thinking_budget"].get<int>());
-    }
-    if (j.contains("reasoning_budget") && j["reasoning_budget"].is_number_integer()) {
-      greq.thinking_budget = std::max(0, j["reasoning_budget"].get<int>());
-    }
-    if (extra.contains("thinking_budget") && extra["thinking_budget"].is_number_integer()) {
-      greq.thinking_budget = std::max(0, extra["thinking_budget"].get<int>());
-    }
-    if (extra.contains("reasoning_budget") && extra["reasoning_budget"].is_number_integer()) {
-      greq.thinking_budget = std::max(0, extra["reasoning_budget"].get<int>());
-    }
     if (j.contains("seed") && j["seed"].is_number_integer()) {
       int64_t s = j["seed"].get<int64_t>();
       if (s > 0) greq.seed = static_cast<uint64_t>(s);

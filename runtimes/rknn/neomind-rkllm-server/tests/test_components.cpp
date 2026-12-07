@@ -16,6 +16,7 @@
   } while (0)
 
 #include "kv_planner.h"
+#include "rep_guard.h"
 #include "sampler.h"
 #include "chat_prompt.h"
 #include "stream_parser.h"
@@ -181,6 +182,16 @@ static void test_kv_planner() {
   KvPlan p_floor_ok = plan_kv_prefix(resident, true, 4500, prompt_rw, true, true, 2048, 4096);
   TEST_ASSERT(p_floor_ok.kind == KvMatchKind::Rewind);
   TEST_ASSERT(p_floor_ok.reused_tokens == 4096);
+
+  // 6. Direct aligned rewind when checkpoints are disabled (ckpt_interval == 0, direct_rewind_align == 32)
+  KvPlan p_direct_off = plan_kv_prefix(resident, true, 0, prompt_rw, true, true, 0, 0, 0);
+  TEST_ASSERT(p_direct_off.kind == KvMatchKind::Cold);
+  KvPlan p_direct_on = plan_kv_prefix(resident, true, 0, prompt_rw, true, true, 0, 0, 32);
+  TEST_ASSERT(p_direct_on.kind == KvMatchKind::Rewind);
+  TEST_ASSERT(p_direct_on.reused_tokens == 4192);
+  TEST_ASSERT(p_direct_on.keep_n_tokens == 4192);
+  TEST_ASSERT(p_direct_on.keep_n_tokens % 32 == 0);
+  TEST_ASSERT(p_direct_on.need_keep_n && !p_direct_on.need_clear_all);
 }
 
 static void test_sampler_large_vocab_paths() {
@@ -382,6 +393,43 @@ static void test_sampler_reset_and_streaming_topk() {
   TEST_ASSERT(sampler.total_generated() == 2);
 }
 
+static void test_detect_rep_loop() {
+  using neomind_rkllm::detect_rep_loop;
+  // Normal JSON / non-repeating tokens
+  std::vector<int32_t> normal = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+  TEST_ASSERT(!detect_rep_loop(normal, 0));
+
+  // Period 1 x 16
+  std::vector<int32_t> p1(16, 42);
+  TEST_ASSERT(detect_rep_loop(p1, 0));
+  TEST_ASSERT(!detect_rep_loop(p1, 2));  // only 14 tokens after start_idx
+
+  // Period 3 x 8
+  std::vector<int32_t> p3 = {99, 98};
+  for (int i = 0; i < 8; ++i) {
+    p3.push_back(10); p3.push_back(20); p3.push_back(30);
+  }
+  TEST_ASSERT(detect_rep_loop(p3, 0));
+
+  // Period 12 x 5
+  std::vector<int32_t> p12;
+  for (int r = 0; r < 5; ++r) {
+    for (int j = 0; j < 12; ++j) p12.push_back(100 + j);
+  }
+  TEST_ASSERT(detect_rep_loop(p12, 0));
+
+  // Period 24 x 4
+  std::vector<int32_t> p24;
+  for (int r = 0; r < 4; ++r) {
+    for (int j = 0; j < 24; ++j) p24.push_back(200 + j);
+  }
+  TEST_ASSERT(detect_rep_loop(p24, 0));
+  // Channel reset after repeating thinking prefix should not trigger false positive
+  p24.push_back(555);
+  p24.push_back(556);
+  TEST_ASSERT(!detect_rep_loop(p24, p24.size() - 2));
+}
+
 int main() {
   test_spark_prompt();
   test_chatml_prompt_and_image_helpers();
@@ -390,6 +438,7 @@ int main() {
   test_stream_parser_stop_and_inline_thinking();
   test_sampler_thinking_budget();
   test_kv_planner();
+  test_detect_rep_loop();
   test_sampler_large_vocab_paths();
   test_sampler_reset_and_streaming_topk();
   std::printf("All clean-room neomind-rkllm-server component unit tests PASSED.\n");

@@ -38,7 +38,8 @@ inline KvPlan plan_kv_prefix(
     bool kv_enable,
     bool cache_prompt,
     size_t ckpt_interval,
-    size_t min_rewind_tokens = 0) {
+    size_t min_rewind_tokens = 0,
+    size_t direct_rewind_align = 0) {
   KvPlan plan;
   if (prompt_tokens.empty()) {
     return plan;
@@ -91,6 +92,19 @@ inline KvPlan plan_kv_prefix(
     size_t usable = std::min(lcp, ckpt_hi);
     size_t keep = (usable / ckpt_interval) * ckpt_interval;
     size_t floor_tokens = std::max(ckpt_interval, min_rewind_tokens);
+    if (keep >= floor_tokens && keep < prompt_tokens.size()) {
+      plan.kind = KvMatchKind::Rewind;
+      plan.reused_tokens = keep;
+      plan.feed_offset = keep;
+      plan.need_clear_all = false;
+      plan.need_keep_n = true;
+      plan.keep_n_tokens = static_cast<uint32_t>(keep);
+      plan.keep_history = 1;
+      return plan;
+    }
+  } else if (direct_rewind_align > 0) {
+    size_t keep = (lcp / direct_rewind_align) * direct_rewind_align;
+    size_t floor_tokens = std::max(direct_rewind_align, min_rewind_tokens);
     if (keep >= floor_tokens && keep < prompt_tokens.size()) {
       plan.kind = KvMatchKind::Rewind;
       plan.reused_tokens = keep;

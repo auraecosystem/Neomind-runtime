@@ -19,6 +19,7 @@
 #define STBI_NO_FAILURE_STRINGS
 #include "stb_image.h"
 #include "chat_prompt.h"
+#include "rep_guard.h"
 
 namespace neomind_rkllm {
 
@@ -59,6 +60,22 @@ size_t read_mem_available_bytes() {
   }
   std::fclose(f);
   return avail_bytes;
+}
+
+size_t read_mem_total_bytes() {
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t total_bytes = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    unsigned long long kb = 0;
+    if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+      total_bytes = static_cast<size_t>(kb) * 1024u;
+      break;
+    }
+  }
+  std::fclose(f);
+  return total_bytes;
 }
 
 size_t tensor_elem_size(int dtype) {
@@ -893,6 +910,20 @@ int RknnEngine::init(const ServerConfig& cfg) {
                vocab_size_, vocab_.linefeed_id, think_close_id_, eos_ids_.size(),
                has_image_id_tag_ ? 1 : 0, has_think_tags_ ? 1 : 0);
 
+  think_close_seq_.clear();
+  think_close_text_.clear();
+  if (think_close_id_ >= 0) {
+    if (vocab_.linefeed_id >= 0) {
+      think_close_seq_ = {vocab_.linefeed_id, think_close_id_, vocab_.linefeed_id, vocab_.linefeed_id};
+    } else {
+      think_close_seq_ = {think_close_id_};
+    }
+    think_close_text_ = tokenizer_->Decode(think_close_seq_.data(), static_cast<int32_t>(think_close_seq_.size()));
+    if (think_close_text_.empty()) {
+      think_close_text_ = "\n</think>\n\n";
+    }
+  }
+
   if (load_embedding(cfg_.embed_path) != 0) {
     return -1;
   }
@@ -920,8 +951,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
     return -1;
   }
 
-  const bool init_dev_samp =
-      (cfg_.sampling_mode == "device") ? true : (cfg_.sampling_mode == "host" ? false : (cfg_.default_thinking_budget <= 0));
+  const bool init_dev_samp = (cfg_.sampling_mode != "host");
   ret = apply_callbacks(init_dev_samp);
   if (ret != RKNN3_SUCCESS) {
     std::fprintf(stderr, "[engine] rknn3_session_set_callback failed ret=%d\n", ret);
@@ -938,12 +968,23 @@ int RknnEngine::init(const ServerConfig& cfg) {
     return ret;
   }
 
-  if (cfg_.kv_enable && cfg_.ckpt_interval > 0 && max_ctx_ > cfg_.ckpt_start + cfg_.ckpt_interval) {
+  effective_ckpt_interval_ = cfg_.ckpt_interval;
+  if (cfg_.kv_enable && effective_ckpt_interval_ > 0 && !cfg_.ckpt_interval_explicit && !cfg_.ckpt_count_explicit) {
+    const size_t mem_total = read_mem_total_bytes();
+    if (mem_total > 0 && mem_total <= 4ULL * 1024ULL * 1024ULL * 1024ULL) {
+      effective_ckpt_interval_ = 0;
+      std::fprintf(stderr,
+                   "[engine] low-RAM host (%zu MB): auto-disabling host KV checkpoints to avoid SDK OOM (override via --ckpt-interval)\n",
+                   mem_total / (1024u * 1024u));
+    }
+  }
+
+  if (cfg_.kv_enable && effective_ckpt_interval_ > 0 && max_ctx_ > cfg_.ckpt_start + effective_ckpt_interval_) {
     rknn3_kvcache_policy_param kvp{};
     kvp.save_checkpoint.checkpoint_start_pos = cfg_.ckpt_start;
-    kvp.save_checkpoint.checkpoint_interval = cfg_.ckpt_interval;
+    kvp.save_checkpoint.checkpoint_interval = effective_ckpt_interval_;
     int64_t room = static_cast<int64_t>(max_ctx_) - cfg_.ckpt_start;
-    int64_t max_cnt = room / cfg_.ckpt_interval;
+    int64_t max_cnt = room / effective_ckpt_interval_;
     int64_t want = (cfg_.ckpt_count > 0 && cfg_.ckpt_count < max_cnt) ? cfg_.ckpt_count : max_cnt;
     kvp.save_checkpoint.max_checkpoint_count = want;
     kvp.save_checkpoint.checkpoint_tail_overwrite = cfg_.ckpt_tail_overwrite;
@@ -952,8 +993,38 @@ int RknnEngine::init(const ServerConfig& cfg) {
       std::fprintf(stderr, "[engine] warning: set_kvcache_policy(SAVE_CHECKPOINT) ret=%d\n", ret);
     } else {
       std::fprintf(stderr, "[engine] kvcache checkpoint policy enabled: start=%d interval=%d count=%lld overwrite=%d\n",
-                   cfg_.ckpt_start, cfg_.ckpt_interval, static_cast<long long>(want),
+                   cfg_.ckpt_start, effective_ckpt_interval_, static_cast<long long>(want),
                    cfg_.ckpt_tail_overwrite ? 1 : 0);
+    }
+  }
+
+  direct_rewind_align_ = 0;
+  if (cfg_.kv_enable && cfg_.kv_direct_rewind && effective_ckpt_interval_ == 0 &&
+      recurrent_states_.empty() && llm_cfg_.n_attention_configs > 0) {
+    std::vector<rknn3_attention_config> attn_cfgs(llm_cfg_.n_attention_configs);
+    int aq_ret = rknn3_query(ctx_, RKNN3_QUERY_ATTENTION_CONFIG, attn_cfgs.data(),
+                             static_cast<uint32_t>(attn_cfgs.size() * sizeof(rknn3_attention_config)));
+    if (aq_ret == RKNN3_SUCCESS) {
+      bool all_full_attn = true;
+      uint32_t rollback_align = 32;
+      for (const auto& ac : attn_cfgs) {
+        if (ac.attention_type != RKNN3_ATTENTION_TYPE_FULL_ATTENTION) {
+          all_full_attn = false;
+          break;
+        }
+        if (ac.rollback_tokens_align > rollback_align) {
+          rollback_align = ac.rollback_tokens_align;
+        }
+      }
+      if (all_full_attn && rollback_align > 0) {
+        direct_rewind_align_ = static_cast<size_t>(rollback_align);
+        std::fprintf(stderr,
+                     "[engine] direct KV rewind enabled: align=%zu (full-attention, zero host checkpoint RAM)\n",
+                     direct_rewind_align_);
+      } else {
+        std::fprintf(stderr,
+                     "[engine] direct KV rewind skipped: model contains non-full-attention layers (sliding/linear)\n");
+      }
     }
   }
 
@@ -1288,6 +1359,9 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
     return 0;
   }
   if (state == RKLLM_RUN_NORMAL && result && result->num_tokens > 0 && run->parser) {
+    if (run->stop_requested) {
+      return 0;
+    }
     if (!run->first_token_seen) {
       run->first_token_seen = true;
       run->first_token_us = now_us();
@@ -1301,6 +1375,7 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
           if (run->in_thinking) {
             if (self->think_close_id_ >= 0 && tid == self->think_close_id_) {
               run->in_thinking = false;
+              run->channel_start_idx = run->gen_token_ids.size();
             } else {
               ++run->thinking_tokens;
             }
@@ -1309,17 +1384,38 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
       }
       ++run->abort_poll_tick;
     }
-    std::string piece;
-    {
-      std::lock_guard<std::mutex> lk(self->tok_mu_);
-      if (result->num_tokens == 1) {
-        piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
-      } else {
-        piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
+    const bool suppress_stray_close =
+        (run->device_sampling && run->forced_close_active && self->think_close_id_ >= 0 &&
+         result->num_tokens == 1 && result->token_ids &&
+         result->token_ids[0] == self->think_close_id_);
+    if (!suppress_stray_close) {
+      std::string piece;
+      {
+        std::lock_guard<std::mutex> lk(self->tok_mu_);
+        if (result->num_tokens == 1) {
+          piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
+        } else {
+          piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
+        }
+      }
+      if (!piece.empty()) {
+        run->parser->feed(piece);
       }
     }
-    if (!piece.empty()) {
-      run->parser->feed(piece);
+    if (run->device_sampling && !run->stop_requested) {
+      if (run->in_thinking && run->thinking_budget > 0 &&
+          run->thinking_tokens >= run->thinking_budget && self->think_close_id_ >= 0) {
+        run->thinking_budget_hit = true;
+        run->stop_requested = true;
+        rknn3_session_stop(self->sess_);
+      } else if (detect_rep_loop(run->gen_token_ids, run->channel_start_idx)) {
+        run->rep_guard_hit = true;
+        if (run->in_thinking && self->think_close_id_ >= 0) {
+          run->thinking_budget_hit = true;
+        }
+        run->stop_requested = true;
+        rknn3_session_stop(self->sess_);
+      }
     }
     if ((run->abort_poll_tick & 7u) == 0u && !run->stop_requested &&
         (self->shutting_down_.load(std::memory_order_relaxed) ||
@@ -1608,7 +1704,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     std::fill(rs.buf.begin(), rs.buf.end(), 0);
   }
 
-  const size_t ckpt_align = (cfg_.ckpt_interval > 0) ? static_cast<size_t>(cfg_.ckpt_interval) : 0;
+  const size_t ckpt_align = (effective_ckpt_interval_ > 0) ? static_cast<size_t>(effective_ckpt_interval_) : 0;
   const size_t min_rewind = (cfg_.min_rewind_tokens > 0) ? static_cast<size_t>(cfg_.min_rewind_tokens) : 0;
   KvPlan plan = (has_images || !recurrent_states_.empty())
                     ? KvPlan{KvMatchKind::Uncached, 0, 0, true, false, 0, 0}
@@ -1620,7 +1716,8 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
                           cfg_.kv_enable,
                           req.cache_prompt,
                           ckpt_align,
-                          min_rewind);
+                          min_rewind,
+                          direct_rewind_align_);
 
   const int64_t clr_start_us = now_us();
   if (plan.need_keep_n) {
@@ -1670,7 +1767,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   const bool want_dev_sampling =
       (cfg_.sampling_mode == "device")
           ? true
-          : (cfg_.sampling_mode == "host" ? false : (req.thinking_budget <= 0 && req.seed == 0));
+          : (cfg_.sampling_mode == "host" ? false : (req.seed == 0));
   if (want_dev_sampling != cur_device_sampling_) {
     int sret = apply_callbacks(want_dev_sampling);
     if (sret != RKNN3_SUCCESS) {
@@ -1723,7 +1820,9 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   run.is_aborted = cb.is_aborted;
   run.start_us = now_us();
   run.device_sampling = cur_device_sampling_;
+  run.thinking_budget = req.thinking_budget;
   run.in_thinking = req.start_in_thinking;
+  run.channel_start_idx = 0;
   if (run.device_sampling) {
     const int reserve_n = (sopts.max_new_tokens > 0 && sopts.max_new_tokens < 512) ? sopts.max_new_tokens : 512;
     run.gen_token_ids.reserve(static_cast<size_t>(reserve_n));
@@ -1767,18 +1866,58 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     return in;
   };
 
+  const bool can_phase2_close =
+      run.device_sampling && req.start_in_thinking &&
+      think_close_id_ >= 0 && !think_close_seq_.empty();
   rknn3_llm_input input = make_input(0, actual_feed_tokens);
   rknn3_llm_infer_param infer{};
-  infer.keep_history = plan.keep_history;
+  infer.keep_history = (plan.keep_history != 0 || can_phase2_close) ? 1 : 0;
   infer.max_new_tokens = sopts.max_new_tokens;
   int ret = rknn3_session_run(sess_, &input, 1, &infer);
+
+  bool forced_close_dev = false;
+  if (run.device_sampling && run.thinking_budget_hit && !run.run_error &&
+      !(run.is_aborted && run.is_aborted()) &&
+      !shutting_down_.load(std::memory_order_relaxed) &&
+      !think_close_seq_.empty()) {
+    const int close_len = static_cast<int>(think_close_seq_.size());
+    const int rem_new = sopts.max_new_tokens - run.gen_tokens - close_len;
+    const int rem_ctx = max_ctx_ - (stats.prompt_tokens + run.gen_tokens + close_len) - 1;
+    const int phase2_max = std::min(rem_new, rem_ctx);
+    if (phase2_max > 0) {
+      parser.feed(think_close_text_);
+      run.gen_token_ids.insert(run.gen_token_ids.end(), think_close_seq_.begin(), think_close_seq_.end());
+      run.gen_tokens += close_len;
+      run.in_thinking = false;
+      run.thinking_budget_hit = false;
+      run.forced_close_active = true;
+      run.stop_requested = false;
+      run.channel_start_idx = run.gen_token_ids.size();
+      forced_close_dev = true;
+
+      rknn3_llm_input close_in{};
+      close_in.role = "user";
+      close_in.input_type = RKNN3_LLM_INPUT_TOKEN;
+      close_in.llm_input.name = "input_embeds";
+      close_in.llm_input.tokens = think_close_seq_.data();
+      close_in.llm_input.n_tokens = static_cast<uint64_t>(close_len);
+      close_in.llm_input.enable_thinking = false;
+
+      rknn3_llm_infer_param infer2{};
+      infer2.keep_history = 1;
+      infer2.max_new_tokens = phase2_max;
+      ret = rknn3_session_run(sess_, &close_in, 1, &infer2);
+    }
+  }
+
   int64_t end_us = now_us();
   parser.flush();
   active_ = nullptr;
 
   RKLLMRunState rstate{};
   const int total_gen = run.device_sampling ? run.gen_tokens : sampler_.total_generated();
-  const bool stopped_cleanly = (ret == RKNN3_SUCCESS || parser.stop_hit()) && !run.run_error;
+  const bool stopped_cleanly =
+      (ret == RKNN3_SUCCESS || parser.stop_hit() || run.rep_guard_hit || run.thinking_budget_hit) && !run.run_error;
   if (stopped_cleanly) {
     rknn3_session_query_state(sess_, &rstate);
     stats.ret = 0;
@@ -1787,9 +1926,9 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     stats.prefill_tokens = actual_feed_tokens;
     stats.completion_tokens = total_gen;
     stats.thinking_tokens = run.device_sampling ? run.thinking_tokens : sampler_.thinking_tokens();
-    stats.forced_answer_close = run.device_sampling ? false : sampler_.forced_answer_close();
+    stats.forced_answer_close = run.device_sampling ? forced_close_dev : sampler_.forced_answer_close();
     stats.veto_hits = run.device_sampling ? 0 : sampler_.veto_hits();
-    stats.guard_triggered = run.device_sampling ? false : sampler_.guard_triggered();
+    stats.guard_triggered = run.device_sampling ? run.rep_guard_hit : sampler_.guard_triggered();
     if (run.first_token_seen) {
       stats.prefill_ms = static_cast<double>(run.first_token_us - run.start_us) / 1000.0;
       stats.decode_ms = static_cast<double>(end_us - run.first_token_us) / 1000.0;

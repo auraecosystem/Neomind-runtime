@@ -35,7 +35,7 @@ void print_usage(const char* prog) {
                "  --vision-content <tag>    Image placeholder token (default: <unk>)\n"
                "  --audio <file.rknn>       Reserved RKNN3 audio encoder model path\n"
                "  --chat-format <mode>      auto|spark|chatml (default: auto)\n"
-               "  --sampling-mode <mode>    auto|device|host (default: auto; device bypasses PCIe logits)\n"
+               "  --sampling-mode <mode>    auto|device|host (default: auto; device + budget/rep guard)\n"
                "  --logits-name <name>      Output logits tensor name (default: auto)\n"
                "  --host <ip>               Listen host (default: 0.0.0.0)\n"
                "  --port <port>             Listen port (default: 8086)\n"
@@ -56,9 +56,11 @@ void print_usage(const char* prog) {
                "  -np, --parallel <n>       Slot count hint (accepted, single NPU slot)\n"
                "  --jinja, --no-webui       llama-server compatibility flags (no-op)\n"
                "  --ckpt-start <n>          KV checkpoint start pos (default: 0)\n"
-               "  --ckpt-interval <n>       KV checkpoint interval (default: 2048)\n"
+               "  --ckpt-interval <n>       KV checkpoint interval (default: 2048; auto-off <=4GB RAM)\n"
+               "  --ckpt-count <n>          Max KV checkpoints (default: 0 = auto)\n"
                "  --min-rewind <n>          Min prefix tokens for checkpoint rewind (default: 0)\n"
                "  --ckpt-overwrite on|off   Tail-overwrite rolling checkpoint slot (default: off)\n"
+               "  --kv-direct-rewind on|off Direct align-based KV rewind without checkpoints (default: on)\n"
                "  --kv on|off               Enable token-LCP KV cache reuse (default: on)\n"
                "  --verbose                 Enable verbose engine diagnostics\n"
                "  -v, --version             Print server version and exit\n",
@@ -167,11 +169,18 @@ int main(int argc, char** argv) {
       cfg.ckpt_start = std::atoi(need_val(arg.c_str()));
     } else if (arg == "--ckpt-interval") {
       cfg.ckpt_interval = std::atoi(need_val(arg.c_str()));
+      cfg.ckpt_interval_explicit = true;
+    } else if (arg == "--ckpt-count") {
+      cfg.ckpt_count = std::atoi(need_val(arg.c_str()));
+      cfg.ckpt_count_explicit = true;
     } else if (arg == "--min-rewind") {
       cfg.min_rewind_tokens = std::atoi(need_val(arg.c_str()));
     } else if (arg == "--ckpt-overwrite") {
       std::string v = need_val(arg.c_str());
       cfg.ckpt_tail_overwrite = (v == "on" || v == "1" || v == "true");
+    } else if (arg == "--kv-direct-rewind") {
+      std::string v = need_val(arg.c_str());
+      cfg.kv_direct_rewind = !(v == "off" || v == "0" || v == "false");
     } else if (arg == "--kv") {
       std::string v = need_val(arg.c_str());
       cfg.kv_enable = !(v == "off" || v == "0" || v == "false");

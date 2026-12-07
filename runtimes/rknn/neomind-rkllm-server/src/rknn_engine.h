@@ -195,6 +195,10 @@ class RknnEngine {
   int vocab_size_ = 0;
   int embedding_dim_ = 0;
   int think_close_id_ = -1;
+  int effective_ckpt_interval_ = 0;
+  size_t direct_rewind_align_ = 0;
+  std::vector<int32_t> think_close_seq_;
+  std::string think_close_text_;
   std::vector<int> eos_ids_;
 
   int embed_fd_ = -1;
@@ -252,7 +256,12 @@ class RknnEngine {
     bool device_sampling = false;
     int gen_tokens = 0;
     int thinking_tokens = 0;
+    int thinking_budget = 0;
     bool in_thinking = false;
+    bool thinking_budget_hit = false;
+    bool forced_close_active = false;
+    bool rep_guard_hit = false;
+    size_t channel_start_idx = 0;
     std::vector<int32_t> gen_token_ids;
   };
   ActiveRun* active_ = nullptr;
