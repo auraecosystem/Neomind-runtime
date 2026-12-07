@@ -6,7 +6,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.4.0";
+inline constexpr const char* kServerVersion = "0.5.0";
 
 struct ServerConfig {
   std::string model_path;
@@ -26,6 +26,7 @@ struct ServerConfig {
   std::string vision_end = "</image>";
   std::string vision_content = "<unk>";
   std::string chat_format = "auto";  // auto | spark | chatml
+  std::string sampling_mode = "auto";  // auto | device | host
 
   std::string host = "0.0.0.0";
   int port = 8086;

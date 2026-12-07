@@ -574,6 +574,7 @@ void HttpServer::handle_client(int client_fd) {
               {"is_processing", engine_.is_busy()},
               {"queue_depth", engine_.queue_depth()},
               {"active_connections", active_conns_.load(std::memory_order_relaxed)},
+              {"sampling_mode", cfg_.sampling_mode},
               {"model", cfg_.model_alias},
           },
       });

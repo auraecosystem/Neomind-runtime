@@ -146,6 +146,7 @@ class RknnEngine {
   int init_vision_model(const ServerConfig& cfg, bool use_native, const char* device_id);
   int init_vision_io();
   int init_internal_share();
+  int apply_callbacks(bool device_sampling);
   int encode_prepared_image(const PreparedImage& img, std::vector<float16>& out_embeds);
   std::vector<int32_t> tokenize_text_locked(const std::string& text) const;
   std::vector<int32_t> tokenize_piece_locked(const std::string& text, bool strip_bos) const;
@@ -164,6 +165,10 @@ class RknnEngine {
   rknn3_context ctx_ = 0;
   rknn3_session* sess_ = nullptr;
   rknn3_llm_config llm_cfg_{};
+  rknn3_llm_param base_llm_params_{};
+  rknn3_sampling_params last_dev_sampling_{};
+  bool has_last_dev_sampling_ = false;
+  bool cur_device_sampling_ = false;
   Tokenizer* tokenizer_ = nullptr;
   VocabInfo vocab_{};
 
@@ -242,6 +247,11 @@ class RknnEngine {
     bool stop_requested = false;
     bool run_error = false;
     uint32_t abort_poll_tick = 0;
+    bool device_sampling = false;
+    int gen_tokens = 0;
+    int thinking_tokens = 0;
+    bool in_thinking = false;
+    std::vector<int32_t> gen_token_ids;
   };
   ActiveRun* active_ = nullptr;
 };

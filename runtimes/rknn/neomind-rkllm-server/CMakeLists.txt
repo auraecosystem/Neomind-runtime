@@ -57,7 +57,7 @@ target_include_directories(neomind_rkllm_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${JSON_INCLUDE_DIR}
 )
-target_compile_options(neomind_rkllm_core PRIVATE -O2 -Wall -Wextra)
+target_compile_options(neomind_rkllm_core PRIVATE -O3 -Wall -Wextra)
 
 if(BUILD_SERVER)
   if(NOT RKNN3_INCLUDE_DIR OR NOT RKNN3_API_LIB OR NOT RKNN3_CP_LIB OR NOT TOKENIZER_INCLUDE_DIR OR NOT TOKENIZER_LIB OR NOT STB_INCLUDE_DIR)
@@ -85,7 +85,7 @@ if(BUILD_SERVER)
     pthread
     dl
   )
-  target_compile_options(neomind-rkllm-server PRIVATE -O2 -Wall -Wextra)
+  target_compile_options(neomind-rkllm-server PRIVATE -O3 -Wall -Wextra)
   set_target_properties(neomind-rkllm-server PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN/lib:/userdata/v120/api:/usr/lib"
@@ -105,7 +105,7 @@ if(BUILD_TESTS)
       ${RKNN3_INCLUDE_DIR}
     )
     target_link_libraries(test_components PRIVATE neomind_rkllm_core)
-    target_compile_options(test_components PRIVATE -O2 -Wall -Wextra)
+    target_compile_options(test_components PRIVATE -O3 -Wall -Wextra)
     add_test(NAME test_components COMMAND test_components)
   endif()
 endif()

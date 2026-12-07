@@ -43,6 +43,22 @@ int64_t now_us() {
   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+size_t read_mem_available_bytes() {
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t avail_bytes = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    unsigned long long kb = 0;
+    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+      avail_bytes = static_cast<size_t>(kb) * 1024u;
+      break;
+    }
+  }
+  std::fclose(f);
+  return avail_bytes;
+}
+
 size_t tensor_elem_size(int dtype) {
   switch (dtype) {
     case RKNN3_TENSOR_FLOAT32: return 4;
@@ -174,7 +190,11 @@ int RknnEngine::load_embedding(const std::string& path) {
   void* mapped = mmap(nullptr, embed_size_, PROT_READ, MAP_PRIVATE, embed_fd_, 0);
   if (mapped != MAP_FAILED) {
     embed_map_ = mapped;
-    madvise(embed_map_, embed_size_, MADV_RANDOM);
+    const size_t avail = read_mem_available_bytes();
+    const bool warm = (avail / 3u >= embed_size_);
+    madvise(embed_map_, embed_size_, warm ? MADV_WILLNEED : MADV_RANDOM);
+    std::fprintf(stderr, "[engine] embed mmap bytes=%zu mem_avail_mb=%zu madvise=%s\n",
+                 embed_size_, avail / (1024u * 1024u), warm ? "WILLNEED" : "RANDOM");
   } else {
     embed_map_ = nullptr;
     std::fprintf(stderr, "[engine] mmap embed failed, falling back to pread: %s\n", path.c_str());
@@ -746,12 +766,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
     all_output_tensors_.push_back(t);
     return 0;
   };
-
-  if (make_output_tensor(chosen_out_idx) != 0) {
-    std::fprintf(stderr, "[engine] rknn3_create_mem for output logits failed\n");
-    return -1;
-  }
-  has_output_tensor_ = true;
+  has_output_tensor_ = false;
 
   n_input_tensors_ = static_cast<int>(io_num.n_input);
   input_tensors_ = static_cast<rknn3_tensor*>(std::calloc(static_cast<size_t>(n_input_tensors_), sizeof(rknn3_tensor)));
@@ -822,6 +837,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
       }
     }
   }
+  has_output_tensor_ = !all_output_tensors_.empty();
 
   if (llm_cfg_.rope_cache_host_storage) {
     if (rope_names_.empty()) {
@@ -894,6 +910,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
   params.vocab_info.ignore_eos_token = 0;
   std::memcpy(params.vocab_info.special_bos_id, vocab_.special_bos_id, sizeof(vocab_.special_bos_id));
   std::memcpy(params.vocab_info.special_eos_id, vocab_.special_eos_id, sizeof(vocab_.special_eos_id));
+  base_llm_params_ = params;
 
   sess_ = rknn3_session_init(ctx_, &params, 1);
   if (!sess_) {
@@ -901,30 +918,16 @@ int RknnEngine::init(const ServerConfig& cfg) {
     return -1;
   }
 
-  RKLLMCallback cb{};
-  cb.result_callback = cb_result;
-  cb.result_userdata = this;
-  cb.sampling_callback = cb_sampling;
-  cb.sampling_userdata = this;
-  cb.tokenizer_callback = cb_tokenizer;
-  cb.tokenizer_userdata = this;
-  cb.embed_callback = cb_embed;
-  cb.embed_userdata = this;
-  cb.output_callback = cb_output;
-  cb.output_userdata = this;
-  cb.output_tensors = all_output_tensors_.data();
-  cb.n_output_tensors = static_cast<uint32_t>(all_output_tensors_.size());
-  cb.input_callback = cb_input;
-  cb.input_userdata = this;
-  if (!ext_input_idx_.empty()) {
-    cb.input_tensors_index = ext_input_idx_.data();
-    cb.n_input_tensors = static_cast<uint32_t>(ext_input_idx_.size());
-  }
-  ret = rknn3_session_set_callback(sess_, &cb);
+  const bool init_dev_samp =
+      (cfg_.sampling_mode == "device") ? true : (cfg_.sampling_mode == "host" ? false : (cfg_.default_thinking_budget <= 0));
+  ret = apply_callbacks(init_dev_samp);
   if (ret != RKNN3_SUCCESS) {
     std::fprintf(stderr, "[engine] rknn3_session_set_callback failed ret=%d\n", ret);
     return ret;
   }
+  std::fprintf(stderr, "[engine] sampling_mode=%s active=%s (outputs=%zu ext_inputs=%zu)\n",
+               cfg_.sampling_mode.c_str(), cur_device_sampling_ ? "device" : "host",
+               all_output_tensors_.size(), ext_input_idx_.size());
 
   // Clear runtime auto-wrapping once; we pass exact token sequences formatted by SparkPrompt.
   ret = rknn3_session_set_chat_template(sess_, "", "", "");
@@ -970,6 +973,38 @@ int RknnEngine::init(const ServerConfig& cfg) {
                uses_chatml_ ? "chatml" : "spark", has_vision_ ? 1 : 0);
 
   return 0;
+}
+
+int RknnEngine::apply_callbacks(bool device_sampling) {
+  if (!sess_) return -1;
+  RKLLMCallback cb{};
+  cb.result_callback = cb_result;
+  cb.result_userdata = this;
+  if (!device_sampling) {
+    cb.sampling_callback = cb_sampling;
+    cb.sampling_userdata = this;
+  }
+  cb.tokenizer_callback = cb_tokenizer;
+  cb.tokenizer_userdata = this;
+  cb.embed_callback = cb_embed;
+  cb.embed_userdata = this;
+  if (!recurrent_states_.empty() && !all_output_tensors_.empty()) {
+    cb.output_callback = cb_output;
+    cb.output_userdata = this;
+    cb.output_tensors = all_output_tensors_.data();
+    cb.n_output_tensors = static_cast<uint32_t>(all_output_tensors_.size());
+  }
+  if (!ext_input_idx_.empty()) {
+    cb.input_callback = cb_input;
+    cb.input_userdata = this;
+    cb.input_tensors_index = ext_input_idx_.data();
+    cb.n_input_tensors = static_cast<uint32_t>(ext_input_idx_.size());
+  }
+  int ret = rknn3_session_set_callback(sess_, &cb);
+  if (ret == RKNN3_SUCCESS) {
+    cur_device_sampling_ = device_sampling;
+  }
+  return ret;
 }
 
 std::vector<int32_t> RknnEngine::tokenize_text_locked(const std::string& text) const {
@@ -1060,7 +1095,9 @@ int RknnEngine::cb_output(void* ud, rknn3_tensor* out_tensors, uint32_t n_out, L
       }
     }
     if (sidx < 0 || static_cast<size_t>(sidx) >= self->recurrent_states_.size()) continue;
-    rknn3_mem_sync(self->ctx_, out_tensors[k].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    if (out_tensors[k].mem->priv_data) {
+      rknn3_mem_sync(self->ctx_, out_tensors[k].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    }
     RecurrentState& rs = self->recurrent_states_[static_cast<size_t>(sidx)];
     if (rs.transpose_nchw_to_nc1hwc2 && rs.elem_bytes == 2 &&
         rs.buf.size() >= rs.c1 * rs.hw * rs.c2 * 2 &&
@@ -1143,7 +1180,9 @@ int RknnEngine::cb_input(void* ud, rknn3_tensor* in_tensors, uint32_t n_in, LLMI
       } else {
         return -1;
       }
-      rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+      if (in_tensors[i].mem->priv_data) {
+        rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+      }
       continue;
     }
 
@@ -1154,7 +1193,9 @@ int RknnEngine::cb_input(void* ud, rknn3_tensor* in_tensors, uint32_t n_in, LLMI
       const size_t nbytes = std::min(rs.buf.size(), static_cast<size_t>(in_tensors[i].mem->size));
       if (nbytes > 0) {
         std::memcpy(in_tensors[i].mem->virt_addr, rs.buf.data(), nbytes);
-        rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+        if (in_tensors[i].mem->priv_data) {
+          rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+        }
       }
       continue;
     }
@@ -1205,7 +1246,9 @@ int RknnEngine::cb_input(void* ud, rknn3_tensor* in_tensors, uint32_t n_in, LLMI
       }
       std::memcpy(dst, src, copy_bytes);
     }
-    rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+    if (in_tensors[i].mem->priv_data) {
+      rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+    }
   }
   return 0;
 }
@@ -1243,6 +1286,27 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
     return 0;
   }
   if (state == RKLLM_RUN_NORMAL && result && result->num_tokens > 0 && run->parser) {
+    if (!run->first_token_seen) {
+      run->first_token_seen = true;
+      run->first_token_us = now_us();
+    }
+    if (run->device_sampling) {
+      run->gen_tokens += result->num_tokens;
+      if (result->token_ids) {
+        for (int32_t k = 0; k < result->num_tokens; ++k) {
+          const int32_t tid = result->token_ids[k];
+          run->gen_token_ids.push_back(tid);
+          if (run->in_thinking) {
+            if (self->think_close_id_ >= 0 && tid == self->think_close_id_) {
+              run->in_thinking = false;
+            } else {
+              ++run->thinking_tokens;
+            }
+          }
+        }
+      }
+      ++run->abort_poll_tick;
+    }
     std::string piece;
     {
       std::lock_guard<std::mutex> lk(self->tok_mu_);
@@ -1601,13 +1665,67 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   sopts.pres_penalty = req.pres_penalty;
   sopts.seed = req.seed;
 
-  sampler_.reset(sopts);
+  const bool want_dev_sampling =
+      (cfg_.sampling_mode == "device")
+          ? true
+          : (cfg_.sampling_mode == "host" ? false : (req.thinking_budget <= 0 && req.seed == 0));
+  if (want_dev_sampling != cur_device_sampling_) {
+    int sret = apply_callbacks(want_dev_sampling);
+    if (sret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[engine] req=%d warning: apply_callbacks(%s) failed ret=%d, keeping %s\n",
+                   req_id, want_dev_sampling ? "device" : "host", sret,
+                   cur_device_sampling_ ? "device" : "host");
+    }
+  }
+
+  if (cur_device_sampling_) {
+    rknn3_sampling_params sp{};
+    if (sopts.temperature <= 0.0f || sopts.top_k == 1) {
+      sp.top_k = 1;
+      sp.top_p = 1.0f;
+      sp.temperature = 1.0f;
+    } else {
+      sp.top_k = (sopts.top_k > 0) ? sopts.top_k : 0;
+      sp.top_p = sopts.top_p;
+      sp.temperature = sopts.temperature;
+    }
+    sp.repeat_penalty = sopts.repeat_penalty;
+    sp.frequency_penalty = sopts.freq_penalty;
+    sp.presence_penalty = sopts.pres_penalty;
+    const bool changed = !has_last_dev_sampling_ ||
+                         sp.top_k != last_dev_sampling_.top_k ||
+                         sp.top_p != last_dev_sampling_.top_p ||
+                         sp.temperature != last_dev_sampling_.temperature ||
+                         sp.repeat_penalty != last_dev_sampling_.repeat_penalty ||
+                         sp.frequency_penalty != last_dev_sampling_.frequency_penalty ||
+                         sp.presence_penalty != last_dev_sampling_.presence_penalty;
+    if (changed) {
+      rknn3_llm_param p = base_llm_params_;
+      p.sampling_param = sp;
+      int pret = rknn3_session_set_llm_param(sess_, &p, 1);
+      if (pret != RKNN3_SUCCESS) {
+        std::fprintf(stderr, "[engine] req=%d warning: rknn3_session_set_llm_param failed ret=%d\n",
+                     req_id, pret);
+      } else {
+        last_dev_sampling_ = sp;
+        has_last_dev_sampling_ = true;
+      }
+    }
+  } else {
+    sampler_.reset(sopts);
+  }
 
   ActiveRun run;
   run.self = this;
   run.sampler = &sampler_;
   run.is_aborted = cb.is_aborted;
   run.start_us = now_us();
+  run.device_sampling = cur_device_sampling_;
+  run.in_thinking = req.start_in_thinking;
+  if (run.device_sampling) {
+    const int reserve_n = (sopts.max_new_tokens > 0 && sopts.max_new_tokens < 512) ? sopts.max_new_tokens : 512;
+    run.gen_token_ids.reserve(static_cast<size_t>(reserve_n));
+  }
 
   const bool inline_thinking = (req.reasoning_format == "none");
   SparkStreamParser parser(
@@ -1657,6 +1775,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
   active_ = nullptr;
 
   RKLLMRunState rstate{};
+  const int total_gen = run.device_sampling ? run.gen_tokens : sampler_.total_generated();
   const bool stopped_cleanly = (ret == RKNN3_SUCCESS || parser.stop_hit()) && !run.run_error;
   if (stopped_cleanly) {
     rknn3_session_query_state(sess_, &rstate);
@@ -1664,11 +1783,11 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
     stats.kv_kind = plan.kind;
     stats.reused_tokens = static_cast<int>(plan.reused_tokens);
     stats.prefill_tokens = actual_feed_tokens;
-    stats.completion_tokens = sampler_.total_generated();
-    stats.thinking_tokens = sampler_.thinking_tokens();
-    stats.forced_answer_close = sampler_.forced_answer_close();
-    stats.veto_hits = sampler_.veto_hits();
-    stats.guard_triggered = sampler_.guard_triggered();
+    stats.completion_tokens = total_gen;
+    stats.thinking_tokens = run.device_sampling ? run.thinking_tokens : sampler_.thinking_tokens();
+    stats.forced_answer_close = run.device_sampling ? false : sampler_.forced_answer_close();
+    stats.veto_hits = run.device_sampling ? 0 : sampler_.veto_hits();
+    stats.guard_triggered = run.device_sampling ? false : sampler_.guard_triggered();
     if (run.first_token_seen) {
       stats.prefill_ms = static_cast<double>(run.first_token_us - run.start_us) / 1000.0;
       stats.decode_ms = static_cast<double>(end_us - run.first_token_us) / 1000.0;
@@ -1680,7 +1799,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
       stats.finish_reason = "stop";
     } else if (parser.tool_call_count() > 0) {
       stats.finish_reason = "tool_calls";
-    } else if (sopts.max_new_tokens > 0 && sampler_.total_generated() >= sopts.max_new_tokens) {
+    } else if (sopts.max_new_tokens > 0 && total_gen >= sopts.max_new_tokens) {
       stats.finish_reason = "length";
     } else {
       stats.finish_reason = "stop";
@@ -1688,7 +1807,7 @@ GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCall
 
     if (!has_images && recurrent_states_.empty() && req.cache_prompt && cfg_.kv_enable && !run.stop_requested) {
       resident_tokens_ = *prompt_tokens_ptr;
-      const auto& gen_toks = sampler_.generated_tokens();
+      const auto& gen_toks = run.device_sampling ? run.gen_token_ids : sampler_.generated_tokens();
       resident_tokens_.insert(resident_tokens_.end(), gen_toks.begin(), gen_toks.end());
       resident_valid_ = true;
       if (prompt_tokens_ptr->size() > ckpt_hi_) {

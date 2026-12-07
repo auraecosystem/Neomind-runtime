@@ -33,6 +33,7 @@ void print_usage(const char* prog) {
                "  --vision-content <tag>    Image placeholder token (default: <unk>)\n"
                "  --audio <file.rknn>       Reserved RKNN3 audio encoder model path\n"
                "  --chat-format <mode>      auto|spark|chatml (default: auto)\n"
+               "  --sampling-mode <mode>    auto|device|host (default: auto; device bypasses PCIe logits)\n"
                "  --logits-name <name>      Output logits tensor name (default: auto)\n"
                "  --host <ip>               Listen host (default: 0.0.0.0)\n"
                "  --port <port>             Listen port (default: 8086)\n"
@@ -109,6 +110,13 @@ int main(int argc, char** argv) {
       cfg.audio_path = need_val(arg.c_str());
     } else if (arg == "--chat-format") {
       cfg.chat_format = need_val(arg.c_str());
+    } else if (arg == "--sampling-mode") {
+      cfg.sampling_mode = need_val(arg.c_str());
+      if (cfg.sampling_mode != "auto" && cfg.sampling_mode != "device" && cfg.sampling_mode != "host") {
+        std::fprintf(stderr, "invalid --sampling-mode '%s' (expected auto|device|host)\n",
+                     cfg.sampling_mode.c_str());
+        return 2;
+      }
     } else if (arg == "--logits-name") {
       cfg.logits_name = need_val(arg.c_str());
     } else if (arg == "--device-id") {
