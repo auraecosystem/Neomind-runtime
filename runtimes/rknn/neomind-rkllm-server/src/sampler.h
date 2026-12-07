@@ -37,7 +37,11 @@ struct SamplingOptions {
 // deterministic thinking-budget enforcement (`</think>` injection).
 class TokenSampler {
  public:
+  TokenSampler() = default;
   explicit TokenSampler(const SamplingOptions& opts);
+
+  /// Reset sampler state for a new request while reusing internal scratch buffers.
+  void reset(const SamplingOptions& opts);
 
   // Select next token ID from `vocab_size` FP16 logits.
   int sample(const float16* logits);

@@ -6,7 +6,7 @@
 
 namespace neomind_rkllm {
 
-inline constexpr const char* kServerVersion = "0.3.0";
+inline constexpr const char* kServerVersion = "0.4.0";
 
 struct ServerConfig {
   std::string model_path;
@@ -56,6 +56,9 @@ struct ServerConfig {
   int min_rewind_tokens = 0;
   bool ckpt_tail_overwrite = false;
   int request_timeout_sec = 1800;
+  int max_connections = 32;
+  int max_queue = 8;
+  int max_image_pixels = 16777216;  // 4096x4096 safety ceiling
   bool verbose = false;
 };
 

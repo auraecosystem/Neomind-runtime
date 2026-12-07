@@ -1,4 +1,4 @@
-# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.3.0`)
+# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.4.0`)
 
 Clean-room **Apache-2.0** OpenAI-compatible HTTP inference server for Rockchip
 RKNPU3 (`RK1828` coprocessor + `RK3572` host on-chip `/dev/rknpu3`), hosted cleanly without
@@ -9,7 +9,7 @@ redistributing any Rockchip proprietary binaries.
 - **Previous blocker (2026-10)**: Redistributing Rockchip's proprietary `librknn3_api.so` /
   `librknn3_api_rkcp.so` or wrapping AGPL/GPL-3.0 code was disallowed without written
   permission from Rockchip.
-- **Solution (`neomind-rkllm-server` v0.3.0)**:
+- **Solution (`neomind-rkllm-server` v0.4.0)**:
   1. Written from scratch under **Apache-2.0** in `runtimes/rknn/neomind-rkllm-server/`
      (uses only Apache-2.0 headers/tokenizer from `airockchip/rknn3-model-zoo`, MIT `nlohmann/json`, and MIT/PD `stb_image`).
   2. Release tarballs (`neomind-rkllm-server-<ver>-linux-aarch64-rknn3.tar.gz`) contain
@@ -40,8 +40,8 @@ redistributing any Rockchip proprietary binaries.
   - `GET /slots`, `POST /tokenize`, `POST /detokenize`, `OPTIONS` CORS preflight, and `--api-key` Bearer enforcement
   - `POST /v1/chat/completions` & `POST /chat/completions` (SSE + non-stream, `image_url`, `input_image`, Anthropic `image.source.base64`, `llama-server` `image_data` + `[img-N]`, `input_audio` validation, `stop` sequences, `reasoning_format` `deepseek|auto|none`, `response_format` `json_object`/`json_schema`, `<think>` / `<|tool_call|>` parsing)
   - Common `llama-server` CLI aliases: `-c`/`--ctx-size`, `--alias`, `--mmproj`, `-n`/`--n-predict`, `--repeat-penalty`, `--reasoning-format`, `--api-key`, `-np`/`--parallel`, `--jinja`, `--no-webui`
-  - Archive SHA-256 (`neomind-rkllm-server-v0.3.0-linux-aarch64-rknn3.tar.gz`): `7c336b82e9c4178efc0baf651cdfd1a017e634b3574198545aa0fd051f3b2e3f`
-  - `-v` / `--version` -> `neomind-rkllm-server version: 0.3.0 (rknn3)`
+  - Archive SHA-256 (`neomind-rkllm-server-v0.4.0-linux-aarch64-rknn3.tar.gz`): `7aa157845fd1651e067152c8e948736ae5e8087c97bac360d6283f8fee2e5220`
+  - `-v` / `--version` -> `neomind-rkllm-server version: 0.4.0 (rknn3)`
 
 ## Device Integration in NeoMind `v1.4.6+`
 

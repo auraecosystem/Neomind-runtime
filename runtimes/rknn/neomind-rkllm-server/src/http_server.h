@@ -2,6 +2,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 
 #include "config.h"
@@ -15,6 +17,7 @@ class HttpServer {
   ~HttpServer();
 
   int start();
+  void signal_stop();
   void stop();
   void wait_forever();
 
@@ -25,6 +28,9 @@ class HttpServer {
   RknnEngine& engine_;
   int listen_fd_ = -1;
   std::atomic<bool> running_{false};
+  std::atomic<int> active_conns_{0};
+  std::mutex active_mu_;
+  std::condition_variable active_cv_;
 };
 
 }  // namespace neomind_rkllm

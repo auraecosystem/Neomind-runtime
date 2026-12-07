@@ -15,7 +15,7 @@ neomind_rkllm::HttpServer* g_srv = nullptr;
 void on_signal(int sig) {
   (void)sig;
   if (g_srv) {
-    g_srv->stop();
+    g_srv->signal_stop();
   }
 }
 
@@ -48,6 +48,8 @@ void print_usage(const char* prog) {
                "  --top-k <n>               Default top_k (default: 20)\n"
                "  --repeat-penalty <f>      Default repeat penalty (default: 1.0)\n"
                "  --api-key <key>           Optional Bearer API key for non-health endpoints\n"
+               "  --max-connections <n>     Max concurrent HTTP connections (default: 32)\n"
+               "  --max-queue <n>           Max queued generation requests before 503 (default: 8)\n"
                "  -np, --parallel <n>       Slot count hint (accepted, single NPU slot)\n"
                "  --jinja, --no-webui       llama-server compatibility flags (no-op)\n"
                "  --ckpt-start <n>          KV checkpoint start pos (default: 0)\n"
@@ -55,6 +57,7 @@ void print_usage(const char* prog) {
                "  --min-rewind <n>          Min prefix tokens for checkpoint rewind (default: 0)\n"
                "  --ckpt-overwrite on|off   Tail-overwrite rolling checkpoint slot (default: off)\n"
                "  --kv on|off               Enable token-LCP KV cache reuse (default: on)\n"
+               "  --verbose                 Enable verbose engine diagnostics\n"
                "  -v, --version             Print server version and exit\n",
                prog);
 }
@@ -140,6 +143,12 @@ int main(int argc, char** argv) {
       cfg.default_repeat_penalty = std::strtof(need_val(arg.c_str()), nullptr);
     } else if (arg == "--api-key") {
       cfg.api_key = need_val(arg.c_str());
+    } else if (arg == "--max-connections") {
+      cfg.max_connections = std::max(1, std::atoi(need_val(arg.c_str())));
+    } else if (arg == "--max-queue") {
+      cfg.max_queue = std::max(1, std::atoi(need_val(arg.c_str())));
+    } else if (arg == "--verbose") {
+      cfg.verbose = true;
     } else if (arg == "-np" || arg == "--parallel") {
       (void)need_val(arg.c_str());
     } else if (arg == "--jinja" || arg == "--no-webui") {
@@ -187,6 +196,7 @@ int main(int argc, char** argv) {
 
   srv.wait_forever();
   std::fprintf(stderr, "[main] shutting down...\n");
+  srv.stop();
   g_srv = nullptr;
   engine.shutdown();
   return 0;

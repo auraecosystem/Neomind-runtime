@@ -11,6 +11,7 @@ namespace neomind_rkllm {
 
 namespace {
 
+#if !(defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
 const std::array<float, 65536>& fp16_lut() {
   static const auto lut = []() {
     std::array<float, 65536> tbl{};
@@ -25,14 +26,43 @@ const std::array<float, 65536>& fp16_lut() {
   }();
   return lut;
 }
+#endif
+
+inline float read_fp16_as_f32(const float16* logits, int i) {
+  uint16_t bits = 0;
+  std::memcpy(&bits, &logits[i], sizeof(bits));
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+  __fp16 h{};
+  std::memcpy(&h, &bits, sizeof(h));
+  float val = static_cast<float>(h);
+  return std::isfinite(val) ? val : -std::numeric_limits<float>::infinity();
+#else
+  return fp16_lut()[bits];
+#endif
+}
 
 }  // namespace
 
-TokenSampler::TokenSampler(const SamplingOptions& opts)
-    : opts_(opts),
-      scores_(opts.vocab_size > 0 ? static_cast<size_t>(opts.vocab_size) : 0, 0.0f),
-      rng_(opts.seed != 0 ? static_cast<uint32_t>(opts.seed) : std::random_device{}()),
-      in_thinking_(opts.start_in_thinking) {}
+TokenSampler::TokenSampler(const SamplingOptions& opts) {
+  reset(opts);
+}
+
+void TokenSampler::reset(const SamplingOptions& opts) {
+  opts_ = opts;
+  rng_.seed(opts.seed != 0 ? static_cast<uint32_t>(opts.seed) : std::random_device{}());
+  gen_.clear();
+  token_counts_.clear();
+  banned_.clear();
+  cand_.clear();
+  probs_.clear();
+  in_thinking_ = opts.start_in_thinking;
+  forced_answer_close_ = false;
+  guard_triggered_ = false;
+  think_tokens_ = 0;
+  channel_start_idx_ = 0;
+  channel_veto_hits_ = 0;
+  total_veto_hits_ = 0;
+}
 
 bool TokenSampler::is_eos(int tok) const {
   for (int e : opts_.eos_ids) {
@@ -127,12 +157,6 @@ int TokenSampler::select_from_logits(const float16* logits) {
     return 0;
   }
   static_assert(sizeof(float16) == 2, "float16 must be 2 bytes");
-  const auto& lut = fp16_lut();
-  const auto read_bits = [logits](int i) -> uint16_t {
-    uint16_t bits = 0;
-    std::memcpy(&bits, &logits[i], sizeof(bits));
-    return bits;
-  };
 
   const bool need_penalties =
       (opts_.repeat_penalty > 1.0f || opts_.freq_penalty != 0.0f || opts_.pres_penalty != 0.0f);
@@ -141,9 +165,9 @@ int TokenSampler::select_from_logits(const float16* logits) {
   // Fast greedy scan when no penalties or bans modify scores.
   if ((opts_.temperature <= 0.0f || opts_.top_k == 1) && !need_scores_buf) {
     int best = 0;
-    float best_v = lut[read_bits(0)];
+    float best_v = read_fp16_as_f32(logits, 0);
     for (int i = 1; i < v; ++i) {
-      float val = lut[read_bits(i)];
+      float val = read_fp16_as_f32(logits, i);
       if (val > best_v) {
         best_v = val;
         best = i;
@@ -152,57 +176,16 @@ int TokenSampler::select_from_logits(const float16* logits) {
     return best;
   }
 
-  for (int i = 0; i < v; ++i) {
-    scores_[static_cast<size_t>(i)] = lut[read_bits(i)];
-  }
-
-  if (need_penalties) {
-    for (const auto& kv : token_counts_) {
-      int id = kv.first;
-      int cnt = kv.second;
-      if (id < 0 || id >= v || cnt <= 0) continue;
-      float& s = scores_[static_cast<size_t>(id)];
-      if (!std::isfinite(s)) continue;
-      if (opts_.repeat_penalty > 1.0f) {
-        s = (s > 0.0f) ? (s / opts_.repeat_penalty) : (s * opts_.repeat_penalty);
-      }
-      if (opts_.freq_penalty != 0.0f) {
-        s -= opts_.freq_penalty * static_cast<float>(cnt);
-      }
-      if (opts_.pres_penalty != 0.0f) {
-        s -= opts_.pres_penalty;
-      }
-    }
-  }
-
-  for (int b : banned_) {
-    if (b >= 0 && b < v) {
-      scores_[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
-    }
-  }
-
-  if (opts_.temperature <= 0.0f || opts_.top_k == 1) {
-    int best = 0;
-    float best_v = scores_[0];
-    for (int i = 1; i < v; ++i) {
-      float val = scores_[static_cast<size_t>(i)];
-      if (val > best_v) {
-        best_v = val;
-        best = i;
-      }
-    }
-    return best;
-  }
-
+  // Fast single-pass Top-K heap scan without materializing a 512 KB scores buffer.
   cand_.clear();
-  if (opts_.top_k > 0 && opts_.top_k < v) {
+  if (!need_scores_buf && opts_.top_k > 0 && opts_.top_k < v) {
     const size_t k = static_cast<size_t>(opts_.top_k);
     cand_.reserve(k);
     auto min_cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
       return a.first > b.first;
     };
     for (int i = 0; i < v; ++i) {
-      float s = scores_[static_cast<size_t>(i)];
+      float s = read_fp16_as_f32(logits, i);
       if (cand_.size() < k) {
         cand_.emplace_back(s, i);
         if (cand_.size() == k) {
@@ -219,27 +202,97 @@ int TokenSampler::select_from_logits(const float16* logits) {
                 return a.first > b.first;
               });
   } else {
-    // Nucleus-only path (top_k <= 0): keep only logits within 16 nats of max_raw after scaling.
-    float max_raw = scores_[0];
-    for (int i = 1; i < v; ++i) {
-      if (scores_[static_cast<size_t>(i)] > max_raw) {
-        max_raw = scores_[static_cast<size_t>(i)];
-      }
+    if (scores_.size() < static_cast<size_t>(v)) {
+      scores_.resize(static_cast<size_t>(v));
     }
-    if (!std::isfinite(max_raw)) {
-      return 0;
-    }
-    const float cutoff = max_raw - 16.0f * opts_.temperature;
     for (int i = 0; i < v; ++i) {
-      float s = scores_[static_cast<size_t>(i)];
-      if (s >= cutoff) {
-        cand_.emplace_back(s, i);
+      scores_[static_cast<size_t>(i)] = read_fp16_as_f32(logits, i);
+    }
+
+    if (need_penalties) {
+      for (const auto& kv : token_counts_) {
+        int id = kv.first;
+        int cnt = kv.second;
+        if (id < 0 || id >= v || cnt <= 0) continue;
+        float& s = scores_[static_cast<size_t>(id)];
+        if (!std::isfinite(s)) continue;
+        if (opts_.repeat_penalty > 1.0f) {
+          s = (s > 0.0f) ? (s / opts_.repeat_penalty) : (s * opts_.repeat_penalty);
+        }
+        if (opts_.freq_penalty != 0.0f) {
+          s -= opts_.freq_penalty * static_cast<float>(cnt);
+        }
+        if (opts_.pres_penalty != 0.0f) {
+          s -= opts_.pres_penalty;
+        }
       }
     }
-    std::sort(cand_.begin(), cand_.end(),
-              [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
-                return a.first > b.first;
-              });
+
+    for (int b : banned_) {
+      if (b >= 0 && b < v) {
+        scores_[static_cast<size_t>(b)] = -std::numeric_limits<float>::infinity();
+      }
+    }
+
+    if (opts_.temperature <= 0.0f || opts_.top_k == 1) {
+      int best = 0;
+      float best_v = scores_[0];
+      for (int i = 1; i < v; ++i) {
+        float val = scores_[static_cast<size_t>(i)];
+        if (val > best_v) {
+          best_v = val;
+          best = i;
+        }
+      }
+      return best;
+    }
+
+    if (opts_.top_k > 0 && opts_.top_k < v) {
+      const size_t k = static_cast<size_t>(opts_.top_k);
+      cand_.reserve(k);
+      auto min_cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first;
+      };
+      for (int i = 0; i < v; ++i) {
+        float s = scores_[static_cast<size_t>(i)];
+        if (cand_.size() < k) {
+          cand_.emplace_back(s, i);
+          if (cand_.size() == k) {
+            std::make_heap(cand_.begin(), cand_.end(), min_cmp);
+          }
+        } else if (s > cand_.front().first) {
+          std::pop_heap(cand_.begin(), cand_.end(), min_cmp);
+          cand_.back() = {s, i};
+          std::push_heap(cand_.begin(), cand_.end(), min_cmp);
+        }
+      }
+      std::sort(cand_.begin(), cand_.end(),
+                [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                  return a.first > b.first;
+                });
+    } else {
+      // Nucleus-only path (top_k <= 0): keep only logits within 16 nats of max_raw after scaling.
+      float max_raw = scores_[0];
+      for (int i = 1; i < v; ++i) {
+        if (scores_[static_cast<size_t>(i)] > max_raw) {
+          max_raw = scores_[static_cast<size_t>(i)];
+        }
+      }
+      if (!std::isfinite(max_raw)) {
+        return 0;
+      }
+      const float cutoff = max_raw - 16.0f * opts_.temperature;
+      for (int i = 0; i < v; ++i) {
+        float s = scores_[static_cast<size_t>(i)];
+        if (s >= cutoff) {
+          cand_.emplace_back(s, i);
+        }
+      }
+      std::sort(cand_.begin(), cand_.end(),
+                [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                  return a.first > b.first;
+                });
+    }
   }
 
   if (cand_.empty() || !std::isfinite(cand_[0].first)) {

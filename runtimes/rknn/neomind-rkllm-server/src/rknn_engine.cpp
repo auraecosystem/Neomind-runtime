@@ -135,6 +135,10 @@ void RknnEngine::shutdown() {
     delete tokenizer_;
     tokenizer_ = nullptr;
   }
+  if (embed_map_ && embed_map_ != MAP_FAILED) {
+    munmap(embed_map_, embed_size_);
+    embed_map_ = nullptr;
+  }
   if (embed_fd_ >= 0) {
     close(embed_fd_);
     embed_fd_ = -1;
@@ -167,15 +171,34 @@ int RknnEngine::load_embedding(const std::string& path) {
     return -1;
   }
   embedding_dim_ = static_cast<int>(embed_size_ / (static_cast<size_t>(vocab_size_) * sizeof(float16)));
+  void* mapped = mmap(nullptr, embed_size_, PROT_READ, MAP_PRIVATE, embed_fd_, 0);
+  if (mapped != MAP_FAILED) {
+    embed_map_ = mapped;
+    madvise(embed_map_, embed_size_, MADV_RANDOM);
+  } else {
+    embed_map_ = nullptr;
+    std::fprintf(stderr, "[engine] mmap embed failed, falling back to pread: %s\n", path.c_str());
+  }
   return 0;
 }
 
 int RknnEngine::lookup_embed_row(int32_t tid, void* dst) const {
-  if (embed_fd_ < 0 || tid < 0 || tid >= vocab_size_ || embedding_dim_ <= 0) {
+  if (tid < 0 || tid >= vocab_size_ || embedding_dim_ <= 0) {
     return -1;
   }
   const size_t row_bytes = static_cast<size_t>(embedding_dim_) * sizeof(float16);
-  const off_t base_off = static_cast<off_t>(tid) * static_cast<off_t>(row_bytes);
+  const size_t byte_off = static_cast<size_t>(tid) * row_bytes;
+  if (embed_map_) {
+    if (byte_off + row_bytes > embed_size_) {
+      return -1;
+    }
+    std::memcpy(dst, static_cast<const uint8_t*>(embed_map_) + byte_off, row_bytes);
+    return 0;
+  }
+  if (embed_fd_ < 0) {
+    return -1;
+  }
+  const off_t base_off = static_cast<off_t>(byte_off);
   size_t done = 0;
   uint8_t* out = static_cast<uint8_t*>(dst);
   while (done < row_bytes) {
@@ -458,51 +481,37 @@ int RknnEngine::init_vision_io() {
   return 0;
 }
 
-int RknnEngine::encode_image(const std::string& data_uri, std::vector<float16>& out_embeds) {
+int RknnEngine::encode_prepared_image(const PreparedImage& img, std::vector<float16>& out_embeds) {
   if (!has_vision_ || !vision_ctx_) {
     return -1;
   }
-  std::vector<uint8_t> encoded;
-  if (!base64_decode(data_uri, encoded)) {
-    std::fprintf(stderr, "[vision] failed to decode base64 image payload\n");
-    return -1;
-  }
-  int iw = 0, ih = 0, ich = 0;
-  unsigned char* pixels = stbi_load_from_memory(
-      encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich, 3);
-  if (!pixels || iw <= 0 || ih <= 0) {
-    std::fprintf(stderr, "[vision] stbi_load_from_memory failed\n");
-    if (pixels) stbi_image_free(pixels);
-    return -1;
-  }
-
-  std::vector<uint8_t> resized(static_cast<size_t>(vision_w_) * static_cast<size_t>(vision_h_) * 3u);
-  resize_rgb_bilinear(pixels, iw, ih, resized.data(), vision_w_, vision_h_);
-  stbi_image_free(pixels);
-
   const size_t plane = static_cast<size_t>(vision_w_) * static_cast<size_t>(vision_h_);
+  if (img.rgb.size() != plane * 3u) {
+    return -1;
+  }
+
   if (vision_input_dtype_ == RKNN3_TENSOR_UINT8) {
     uint8_t* dst = static_cast<uint8_t*>(vision_inputs_[0].mem->virt_addr);
     if (vision_layout_ == RKNN3_TENSOR_NHWC) {
-      std::memcpy(dst, resized.data(), plane * 3u);
+      std::memcpy(dst, img.rgb.data(), plane * 3u);
     } else {
       for (size_t i = 0; i < plane; ++i) {
-        dst[i] = resized[i * 3u + 0];
-        dst[plane + i] = resized[i * 3u + 1];
-        dst[2u * plane + i] = resized[i * 3u + 2];
+        dst[i] = img.rgb[i * 3u + 0];
+        dst[plane + i] = img.rgb[i * 3u + 1];
+        dst[2u * plane + i] = img.rgb[i * 3u + 2];
       }
     }
   } else if (vision_input_dtype_ == RKNN3_TENSOR_FLOAT16) {
     float16* dst = static_cast<float16*>(vision_inputs_[0].mem->virt_addr);
     if (vision_layout_ == RKNN3_TENSOR_NHWC) {
       for (size_t i = 0; i < plane * 3u; ++i) {
-        dst[i] = fp32_to_fp16(static_cast<float>(resized[i]));
+        dst[i] = fp32_to_fp16(static_cast<float>(img.rgb[i]));
       }
     } else {
       for (size_t i = 0; i < plane; ++i) {
-        dst[i] = fp32_to_fp16(static_cast<float>(resized[i * 3u + 0]));
-        dst[plane + i] = fp32_to_fp16(static_cast<float>(resized[i * 3u + 1]));
-        dst[2u * plane + i] = fp32_to_fp16(static_cast<float>(resized[i * 3u + 2]));
+        dst[i] = fp32_to_fp16(static_cast<float>(img.rgb[i * 3u + 0]));
+        dst[plane + i] = fp32_to_fp16(static_cast<float>(img.rgb[i * 3u + 1]));
+        dst[2u * plane + i] = fp32_to_fp16(static_cast<float>(img.rgb[i * 3u + 2]));
       }
     }
   } else {
@@ -545,7 +554,7 @@ int RknnEngine::encode_image(const std::string& data_uri, std::vector<float16>& 
       }
     }
   }
-  {
+  if (cfg_.verbose) {
     auto fp16_to_f32 = [](uint16_t h) -> float {
       uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
       uint32_t e = (h >> 10) & 0x1fu;
@@ -579,7 +588,7 @@ int RknnEngine::encode_image(const std::string& data_uri, std::vector<float16>& 
       else { min_v = std::min(min_v, v); max_v = std::max(max_v, v); }
     }
     std::fprintf(stderr, "[vision] encoded %dx%d -> elems=%zu nonzero=%zu min=%.3f max=%.3f\n",
-                 iw, ih, n_elems, nonzero, min_v, max_v);
+                 img.orig_w, img.orig_h, n_elems, nonzero, min_v, max_v);
     if (nonzero == 0) {
       std::fprintf(stderr,
                    "[vision] WARNING: vision encoder output is all zeros — verify --vision-weight <file.weight> is supplied if this .rknn requires external weights\n");
@@ -963,7 +972,7 @@ int RknnEngine::init(const ServerConfig& cfg) {
   return 0;
 }
 
-std::vector<int32_t> RknnEngine::tokenize_text(const std::string& text) const {
+std::vector<int32_t> RknnEngine::tokenize_text_locked(const std::string& text) const {
   int cap = static_cast<int>(text.size()) + 64;
   std::vector<int32_t> ids(static_cast<size_t>(cap));
   int n = tokenizer_->Tokenize(text.c_str(), static_cast<int32_t>(text.size()), ids.data(), cap);
@@ -974,8 +983,8 @@ std::vector<int32_t> RknnEngine::tokenize_text(const std::string& text) const {
   return ids;
 }
 
-std::vector<int32_t> RknnEngine::tokenize_piece(const std::string& text, bool strip_bos) const {
-  std::vector<int32_t> ids = tokenize_text(text);
+std::vector<int32_t> RknnEngine::tokenize_piece_locked(const std::string& text, bool strip_bos) const {
+  std::vector<int32_t> ids = tokenize_text_locked(text);
   if (strip_bos && !ids.empty() && vocab_.n_special_bos_id > 0 &&
       ids[0] == vocab_.special_bos_id[0]) {
     std::string bos_piece = tokenizer_->TokenToPiece(ids[0]);
@@ -986,12 +995,22 @@ std::vector<int32_t> RknnEngine::tokenize_piece(const std::string& text, bool st
   return ids;
 }
 
+std::vector<int32_t> RknnEngine::tokenize_text(const std::string& text) const {
+  std::lock_guard<std::mutex> lk(tok_mu_);
+  return tokenize_text_locked(text);
+}
+
+std::vector<int32_t> RknnEngine::tokenize_piece(const std::string& text, bool strip_bos) const {
+  std::lock_guard<std::mutex> lk(tok_mu_);
+  return tokenize_piece_locked(text, strip_bos);
+}
+
 std::vector<int32_t> RknnEngine::tokenize_for_api(const std::string& text, bool add_special) const {
   std::lock_guard<std::mutex> lk(tok_mu_);
   if (!tokenizer_ || text.empty()) {
     return {};
   }
-  return add_special ? tokenize_text(text) : tokenize_piece(text, true);
+  return add_special ? tokenize_text_locked(text) : tokenize_piece_locked(text, true);
 }
 
 std::string RknnEngine::detokenize_for_api(std::vector<int32_t> tokens) const {
@@ -1004,6 +1023,7 @@ std::string RknnEngine::detokenize_for_api(std::vector<int32_t> tokens) const {
 
 int RknnEngine::cb_tokenizer(void* ud, const char* text, int32_t text_len, int32_t* tokens, int32_t max_tokens) {
   auto* self = static_cast<RknnEngine*>(ud);
+  std::lock_guard<std::mutex> lk(self->tok_mu_);
   return self->tokenizer_->Tokenize(text, text_len, tokens, max_tokens);
 }
 
@@ -1201,7 +1221,9 @@ int RknnEngine::cb_sampling(void* ud, float16* logits, char* logits_name) {
     run->first_token_seen = true;
     run->first_token_us = now_us();
   }
-  if (run->stop_requested || (run->is_aborted && run->is_aborted())) {
+  if ((++run->abort_poll_tick & 7u) == 0u &&
+      (run->stop_requested || self->shutting_down_.load(std::memory_order_relaxed) ||
+       (run->is_aborted && run->is_aborted()))) {
     run->stop_requested = true;
     if (!self->eos_ids_.empty()) {
       return self->eos_ids_[0];
@@ -1222,15 +1244,20 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
   }
   if (state == RKLLM_RUN_NORMAL && result && result->num_tokens > 0 && run->parser) {
     std::string piece;
-    if (result->num_tokens == 1) {
-      piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
-    } else {
-      piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
+    {
+      std::lock_guard<std::mutex> lk(self->tok_mu_);
+      if (result->num_tokens == 1) {
+        piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
+      } else {
+        piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
+      }
     }
     if (!piece.empty()) {
       run->parser->feed(piece);
     }
-    if (run->is_aborted && run->is_aborted() && !run->stop_requested) {
+    if ((run->abort_poll_tick & 7u) == 0u && !run->stop_requested &&
+        (self->shutting_down_.load(std::memory_order_relaxed) ||
+         (run->is_aborted && run->is_aborted()))) {
       run->stop_requested = true;
       rknn3_session_stop(self->sess_);
     }
@@ -1238,56 +1265,189 @@ int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
   return 0;
 }
 
-GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallbacks& cb) {
-  GenerateStats stats;
+void RknnEngine::request_shutdown() {
+  shutting_down_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    gate_cv_.notify_all();
+  }
+  if (sess_) {
+    rknn3_session_stop(sess_);
+  }
+}
 
-  // Acquire strict FIFO turn on the single NPU session.
+int RknnEngine::prepare_request(
+    const GenerateRequest& req,
+    PreparedRequest& out,
+    std::string& err) const {
+  out = PreparedRequest{};
+  out.req = req;
+  const bool has_images = !req.images.empty();
+  if (has_images && !has_vision_) {
+    err = "multimodal image input received but --vision encoder is not loaded";
+    return -1;
+  }
+
+  out.effective_prompt = req.prompt_text;
+  if (uses_chatml_ && !req.enable_thinking && has_think_tags_) {
+    const std::string asst_tail = "<|im_start|>assistant\n";
+    if (out.effective_prompt.size() >= asst_tail.size() &&
+        out.effective_prompt.compare(out.effective_prompt.size() - asst_tail.size(),
+                                     asst_tail.size(), asst_tail) == 0) {
+      out.effective_prompt += "<think>\n</think>\n";
+    }
+  }
+
+  const int64_t tok_start_us = now_us();
+  if (has_images) {
+    if (static_cast<int>(vision_embed_dim_) != embedding_dim_) {
+      err = "vision embedding dim does not match llm embedding dim";
+      return -1;
+    }
+    const size_t est_img_toks = req.images.size() * static_cast<size_t>(vision_n_tokens_);
+    if (est_img_toks >= static_cast<size_t>(max_ctx_)) {
+      err = "multimodal prompt exceeds max_context_len";
+      return -1;
+    }
+    out.images.reserve(req.images.size());
+    for (const auto& img_url : req.images) {
+      std::vector<uint8_t> encoded;
+      if (!base64_decode(img_url, encoded)) {
+        err = "failed to decode base64 image payload";
+        return -1;
+      }
+      int iw = 0, ih = 0, ich = 0;
+      if (!stbi_info_from_memory(encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich) ||
+          iw <= 0 || ih <= 0) {
+        err = "invalid image payload (unsupported or corrupt)";
+        return -1;
+      }
+      if (static_cast<int64_t>(iw) * static_cast<int64_t>(ih) > cfg_.max_image_pixels) {
+        err = "image resolution exceeds max allowed pixel budget (" +
+              std::to_string(cfg_.max_image_pixels) + ")";
+        return -1;
+      }
+      unsigned char* pixels = stbi_load_from_memory(
+          encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich, 3);
+      if (!pixels || iw <= 0 || ih <= 0) {
+        if (pixels) stbi_image_free(pixels);
+        err = "failed to decode image pixels";
+        return -1;
+      }
+      PreparedImage pimg;
+      pimg.orig_w = iw;
+      pimg.orig_h = ih;
+      pimg.rgb.resize(static_cast<size_t>(vision_w_) * static_cast<size_t>(vision_h_) * 3u);
+      resize_rgb_bilinear(pixels, iw, ih, pimg.rgb.data(), vision_w_, vision_h_);
+      stbi_image_free(pixels);
+      out.images.push_back(std::move(pimg));
+    }
+  } else {
+    out.prompt_tokens = tokenize_text(out.effective_prompt);
+    if (out.prompt_tokens.empty()) {
+      err = "failed to tokenize prompt";
+      return -1;
+    }
+    if (static_cast<int>(out.prompt_tokens.size()) >= max_ctx_) {
+      err = "prompt exceeds max_context_len";
+      return -1;
+    }
+  }
+  out.tokenize_ms = static_cast<double>(now_us() - tok_start_us) / 1000.0;
+  return 0;
+}
+
+GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallbacks& cb) {
+  PreparedRequest prep;
+  std::string err;
+  if (prepare_request(req, prep, err) != 0) {
+    GenerateStats st;
+    st.ret = -1;
+    st.error = std::move(err);
+    return st;
+  }
+  return generate(prep, cb);
+}
+
+GenerateStats RknnEngine::generate(const PreparedRequest& prep, const EngineCallbacks& cb) {
+  GenerateStats stats;
+  const GenerateRequest& req = prep.req;
+
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    stats.ret = -503;
+    stats.error = "server is shutting down";
+    return stats;
+  }
+  if (queue_depth_.fetch_add(1, std::memory_order_acq_rel) >= cfg_.max_queue) {
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    stats.ret = -503;
+    stats.error = "server busy: request queue full";
+    return stats;
+  }
+
+  // Acquire strict FIFO turn on the single NPU session with disconnect/shutdown awareness.
   std::unique_lock<std::mutex> lk(gate_mu_);
-  uint64_t my_ticket = next_ticket_++;
-  gate_cv_.wait(lk, [&] { return !engine_busy_ && my_ticket == serving_ticket_; });
-  engine_busy_ = true;
-  is_busy_flag_.store(true, std::memory_order_relaxed);
+  const uint64_t my_ticket = next_ticket_++;
+  wait_queue_.push_back(my_ticket);
+
+  auto remove_from_wait_queue = [&]() {
+    for (auto it = wait_queue_.begin(); it != wait_queue_.end(); ++it) {
+      if (*it == my_ticket) {
+        wait_queue_.erase(it);
+        break;
+      }
+    }
+  };
+
+  while (true) {
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      remove_from_wait_queue();
+      lk.unlock();
+      queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+      gate_cv_.notify_all();
+      stats.ret = -503;
+      stats.error = "server is shutting down";
+      return stats;
+    }
+    if (!engine_busy_ && !wait_queue_.empty() && wait_queue_.front() == my_ticket) {
+      wait_queue_.pop_front();
+      engine_busy_ = true;
+      is_busy_flag_.store(true, std::memory_order_relaxed);
+      break;
+    }
+    if (cb.is_aborted && cb.is_aborted()) {
+      remove_from_wait_queue();
+      lk.unlock();
+      queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
+      gate_cv_.notify_all();
+      stats.ret = -499;
+      stats.error = "client disconnected while queued";
+      return stats;
+    }
+    gate_cv_.wait_for(lk, std::chrono::milliseconds(100));
+  }
   lk.unlock();
 
   auto release_gate = [&]() {
     std::lock_guard<std::mutex> ulk(gate_mu_);
     engine_busy_ = false;
     is_busy_flag_.store(false, std::memory_order_relaxed);
-    ++serving_ticket_;
+    queue_depth_.fetch_sub(1, std::memory_order_acq_rel);
     gate_cv_.notify_all();
   };
 
   const int req_id = ++req_seq_;
-  const bool has_images = !req.images.empty();
-  if (has_images && !has_vision_) {
-    stats.ret = -1;
-    stats.error = "multimodal image input received but --vision encoder is not loaded";
-    release_gate();
-    return stats;
-  }
-
-  std::string effective_prompt = req.prompt_text;
-  if (uses_chatml_ && !req.enable_thinking && has_think_tags_) {
-    const std::string asst_tail = "<|im_start|>assistant\n";
-    if (effective_prompt.size() >= asst_tail.size() &&
-        effective_prompt.compare(effective_prompt.size() - asst_tail.size(), asst_tail.size(), asst_tail) == 0) {
-      effective_prompt += "<think>\n</think>\n";
-    }
-  }
-
+  const bool has_images = !prep.images.empty();
   std::vector<float16> combined_embeds;
-  std::vector<int32_t> prompt_tokens;
-  const int64_t tok_start_us = now_us();
+  const std::vector<int32_t>* prompt_tokens_ptr = &prep.prompt_tokens;
+  stats.tokenize_ms = prep.tokenize_ms;
+
+  const int64_t mm_start_us = now_us();
   if (has_images) {
-    if (static_cast<int>(vision_embed_dim_) != embedding_dim_) {
-      stats.ret = -1;
-      stats.error = "vision embedding dim does not match llm embedding dim";
-      release_gate();
-      return stats;
-    }
     std::vector<float16> all_img_embeds;
-    for (const auto& img_url : req.images) {
-      if (encode_image(img_url, all_img_embeds) != 0) {
+    all_img_embeds.reserve(prep.images.size() * vision_output_elems_);
+    for (const auto& pimg : prep.images) {
+      if (encode_prepared_image(pimg, all_img_embeds) != 0) {
         stats.ret = -1;
         stats.error = "failed to encode image input";
         release_gate();
@@ -1296,24 +1456,28 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
     }
 
     const std::string full_ph = cfg_.vision_start + cfg_.vision_content + cfg_.vision_end;
-    const std::string& delim = (effective_prompt.find(full_ph) != std::string::npos)
+    const std::string& delim = (prep.effective_prompt.find(full_ph) != std::string::npos)
                                    ? full_ph
                                    : cfg_.vision_start;
     std::vector<std::string> segments;
     size_t scan = 0;
     while (true) {
-      size_t found = delim.empty() ? std::string::npos : effective_prompt.find(delim, scan);
+      size_t found = delim.empty() ? std::string::npos : prep.effective_prompt.find(delim, scan);
       if (found == std::string::npos) {
-        segments.push_back(effective_prompt.substr(scan));
+        segments.push_back(prep.effective_prompt.substr(scan));
         break;
       }
-      segments.push_back(effective_prompt.substr(scan, found - scan));
+      segments.push_back(prep.effective_prompt.substr(scan, found - scan));
       scan = found + delim.size();
     }
 
     const std::vector<int32_t> vstart_toks = tokenize_piece(cfg_.vision_start, true);
     const std::vector<int32_t> vend_toks = tokenize_piece(cfg_.vision_end, true);
     const size_t img_slice_elems = static_cast<size_t>(vision_n_tokens_) * static_cast<size_t>(embedding_dim_);
+    combined_embeds.reserve(
+        (prep.images.size() * (static_cast<size_t>(vision_n_tokens_) + 8u) +
+         prep.effective_prompt.size() / 2u + 32u) *
+        static_cast<size_t>(embedding_dim_));
     auto append_token_embeds = [&](const std::vector<int32_t>& toks) -> bool {
       for (int32_t tid : toks) {
         size_t off = combined_embeds.size();
@@ -1340,7 +1504,7 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
         release_gate();
         return stats;
       }
-      if (s < req.images.size()) {
+      if (s < prep.images.size()) {
         const std::vector<int32_t> prefix_toks =
             has_image_id_tag_
                 ? tokenize_piece("<image_id>" + std::to_string(s) + "</image_id>" + cfg_.vision_start, true)
@@ -1361,7 +1525,7 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
         }
       }
     }
-    stats.tokenize_ms = static_cast<double>(now_us() - tok_start_us) / 1000.0;
+    stats.tokenize_ms += static_cast<double>(now_us() - mm_start_us) / 1000.0;
     const int total_toks = static_cast<int>(combined_embeds.size() / static_cast<size_t>(embedding_dim_));
     if (total_toks <= 0 || total_toks >= max_ctx_) {
       stats.ret = -1;
@@ -1371,21 +1535,7 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
     }
     stats.prompt_tokens = total_toks;
   } else {
-    prompt_tokens = tokenize_text(effective_prompt);
-    stats.tokenize_ms = static_cast<double>(now_us() - tok_start_us) / 1000.0;
-    if (prompt_tokens.empty()) {
-      stats.ret = -1;
-      stats.error = "failed to tokenize prompt";
-      release_gate();
-      return stats;
-    }
-    if (static_cast<int>(prompt_tokens.size()) >= max_ctx_) {
-      stats.ret = -1;
-      stats.error = "prompt exceeds max_context_len";
-      release_gate();
-      return stats;
-    }
-    stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
+    stats.prompt_tokens = static_cast<int>(prompt_tokens_ptr->size());
   }
 
   for (auto& rs : recurrent_states_) {
@@ -1395,12 +1545,12 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
   const size_t ckpt_align = (cfg_.ckpt_interval > 0) ? static_cast<size_t>(cfg_.ckpt_interval) : 0;
   const size_t min_rewind = (cfg_.min_rewind_tokens > 0) ? static_cast<size_t>(cfg_.min_rewind_tokens) : 0;
   KvPlan plan = (has_images || !recurrent_states_.empty())
-                    ? KvPlan{KvMatchKind::Uncached, 0, 0, 0, 0, true, false}
+                    ? KvPlan{KvMatchKind::Uncached, 0, 0, true, false, 0, 0}
                     : plan_kv_prefix(
                           resident_tokens_,
                           resident_valid_,
                           ckpt_hi_,
-                          prompt_tokens,
+                          *prompt_tokens_ptr,
                           cfg_.kv_enable,
                           req.cache_prompt,
                           ckpt_align,
@@ -1429,6 +1579,10 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
   }
   stats.clear_kv_ms = static_cast<double>(now_us() - clr_start_us) / 1000.0;
 
+  if (cb.on_start) {
+    cb.on_start();
+  }
+
   SamplingOptions sopts;
   sopts.vocab_size = vocab_size_;
   sopts.think_close_id = think_close_id_;
@@ -1447,11 +1601,11 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
   sopts.pres_penalty = req.pres_penalty;
   sopts.seed = req.seed;
 
-  TokenSampler sampler(sopts);
+  sampler_.reset(sopts);
 
   ActiveRun run;
   run.self = this;
-  run.sampler = &sampler;
+  run.sampler = &sampler_;
   run.is_aborted = cb.is_aborted;
   run.start_us = now_us();
 
@@ -1470,12 +1624,10 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
   run.parser = &parser;
   active_ = &run;
 
-  std::vector<int32_t> feed_tokens(
-      prompt_tokens.begin() + static_cast<std::ptrdiff_t>(plan.feed_offset),
-      prompt_tokens.end());
-
   const int actual_feed_tokens =
-      has_images ? stats.prompt_tokens : static_cast<int>(feed_tokens.size());
+      has_images
+          ? stats.prompt_tokens
+          : static_cast<int>(prompt_tokens_ptr->size() - plan.feed_offset);
   auto make_input = [&](int offset, int count) -> rknn3_llm_input {
     rknn3_llm_input in{};
     in.role = "user";
@@ -1488,7 +1640,7 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
     } else {
       in.input_type = RKNN3_LLM_INPUT_TOKEN;
       in.llm_input.name = "input_embeds";
-      in.llm_input.tokens = feed_tokens.data() + offset;
+      in.llm_input.tokens = const_cast<int32_t*>(prompt_tokens_ptr->data() + plan.feed_offset + offset);
       in.llm_input.n_tokens = static_cast<uint64_t>(count);
       in.llm_input.enable_thinking = req.enable_thinking;
     }
@@ -1512,11 +1664,11 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
     stats.kv_kind = plan.kind;
     stats.reused_tokens = static_cast<int>(plan.reused_tokens);
     stats.prefill_tokens = actual_feed_tokens;
-    stats.completion_tokens = sampler.total_generated();
-    stats.thinking_tokens = sampler.thinking_tokens();
-    stats.forced_answer_close = sampler.forced_answer_close();
-    stats.veto_hits = sampler.veto_hits();
-    stats.guard_triggered = sampler.guard_triggered();
+    stats.completion_tokens = sampler_.total_generated();
+    stats.thinking_tokens = sampler_.thinking_tokens();
+    stats.forced_answer_close = sampler_.forced_answer_close();
+    stats.veto_hits = sampler_.veto_hits();
+    stats.guard_triggered = sampler_.guard_triggered();
     if (run.first_token_seen) {
       stats.prefill_ms = static_cast<double>(run.first_token_us - run.start_us) / 1000.0;
       stats.decode_ms = static_cast<double>(end_us - run.first_token_us) / 1000.0;
@@ -1528,19 +1680,19 @@ GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallb
       stats.finish_reason = "stop";
     } else if (parser.tool_call_count() > 0) {
       stats.finish_reason = "tool_calls";
-    } else if (sopts.max_new_tokens > 0 && sampler.total_generated() >= sopts.max_new_tokens) {
+    } else if (sopts.max_new_tokens > 0 && sampler_.total_generated() >= sopts.max_new_tokens) {
       stats.finish_reason = "length";
     } else {
       stats.finish_reason = "stop";
     }
 
     if (!has_images && recurrent_states_.empty() && req.cache_prompt && cfg_.kv_enable && !run.stop_requested) {
-      resident_tokens_ = prompt_tokens;
-      const auto& gen_toks = sampler.generated_tokens();
+      resident_tokens_ = *prompt_tokens_ptr;
+      const auto& gen_toks = sampler_.generated_tokens();
       resident_tokens_.insert(resident_tokens_.end(), gen_toks.begin(), gen_toks.end());
       resident_valid_ = true;
-      if (prompt_tokens.size() > ckpt_hi_) {
-        ckpt_hi_ = prompt_tokens.size();
+      if (prompt_tokens_ptr->size() > ckpt_hi_) {
+        ckpt_hi_ = prompt_tokens_ptr->size();
       }
     } else {
       rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);

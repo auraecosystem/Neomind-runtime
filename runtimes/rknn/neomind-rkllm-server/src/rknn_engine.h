@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -78,8 +79,23 @@ struct GenerateStats {
   double decode_ms = 0.0;
 };
 
+struct PreparedImage {
+  int orig_w = 0;
+  int orig_h = 0;
+  std::vector<uint8_t> rgb;
+};
+
+struct PreparedRequest {
+  GenerateRequest req;
+  std::string effective_prompt;
+  std::vector<int32_t> prompt_tokens;
+  std::vector<PreparedImage> images;
+  double tokenize_ms = 0.0;
+};
+
 struct EngineCallbacks {
   StreamCallbacks stream;
+  std::function<void()> on_start;
   std::function<bool()> is_aborted;
 };
 
@@ -106,10 +122,14 @@ class RknnEngine {
   bool has_think_tags() const { return has_think_tags_; }
   bool uses_chatml() const { return uses_chatml_; }
   bool is_busy() const { return is_busy_flag_.load(std::memory_order_relaxed); }
+  int queue_depth() const { return queue_depth_.load(std::memory_order_relaxed); }
+  void request_shutdown();
 
   std::vector<int32_t> tokenize_for_api(const std::string& text, bool add_special) const;
   std::string detokenize_for_api(std::vector<int32_t> tokens) const;
 
+  int prepare_request(const GenerateRequest& req, PreparedRequest& out, std::string& err) const;
+  GenerateStats generate(const PreparedRequest& prep, const EngineCallbacks& cb);
   GenerateStats generate(const GenerateRequest& req, const EngineCallbacks& cb);
 
  private:
@@ -126,7 +146,9 @@ class RknnEngine {
   int init_vision_model(const ServerConfig& cfg, bool use_native, const char* device_id);
   int init_vision_io();
   int init_internal_share();
-  int encode_image(const std::string& data_uri, std::vector<float16>& out_embeds);
+  int encode_prepared_image(const PreparedImage& img, std::vector<float16>& out_embeds);
+  std::vector<int32_t> tokenize_text_locked(const std::string& text) const;
+  std::vector<int32_t> tokenize_piece_locked(const std::string& text, bool strip_bos) const;
   std::vector<int32_t> tokenize_text(const std::string& text) const;
   std::vector<int32_t> tokenize_piece(const std::string& text, bool strip_bos) const;
 
@@ -169,6 +191,7 @@ class RknnEngine {
   std::vector<int> eos_ids_;
 
   int embed_fd_ = -1;
+  void* embed_map_ = nullptr;
   size_t embed_size_ = 0;
 
   int rope_fd_ = -1;
@@ -192,11 +215,14 @@ class RknnEngine {
   // FIFO gate serializing NPU access while maintaining fair request ordering.
   std::mutex gate_mu_;
   std::condition_variable gate_cv_;
+  std::deque<uint64_t> wait_queue_;
   uint64_t next_ticket_ = 0;
-  uint64_t serving_ticket_ = 0;
   bool engine_busy_ = false;
   std::atomic<bool> is_busy_flag_{false};
+  std::atomic<int> queue_depth_{0};
+  std::atomic<bool> shutting_down_{false};
   mutable std::mutex tok_mu_;
+  TokenSampler sampler_;
 
   // Resident NPU KV cache state (guarded by NPU gate).
   std::vector<int32_t> resident_tokens_;
@@ -215,6 +241,7 @@ class RknnEngine {
     bool first_token_seen = false;
     bool stop_requested = false;
     bool run_error = false;
+    uint32_t abort_poll_tick = 0;
   };
   ActiveRun* active_ = nullptr;
 };

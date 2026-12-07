@@ -339,6 +339,47 @@ static void test_stream_parser_stop_and_inline_thinking() {
   TEST_ASSERT(content3 == "<think>step1</think>answer");
 }
 
+static void test_sampler_reset_and_streaming_topk() {
+  const int vocab = 64;
+  SamplingOptions opts;
+  opts.vocab_size = vocab;
+  opts.eos_ids = {1};
+  opts.think_close_id = 2;
+  opts.start_in_thinking = false;
+  opts.temperature = 0.6f;
+  opts.top_k = 5;
+  opts.top_p = 0.9f;
+  opts.seed = 12345;
+  opts.enable_rep_guard = false;
+
+  std::vector<float16> logits(vocab, fp32_to_fp16(-5.0f));
+  logits[10] = fp32_to_fp16(4.0f);
+  logits[11] = fp32_to_fp16(3.5f);
+  logits[12] = fp32_to_fp16(3.0f);
+
+  TokenSampler sampler;
+  sampler.reset(opts);
+  int t1 = sampler.sample(logits.data());
+  TEST_ASSERT(t1 == 10 || t1 == 11 || t1 == 12);
+  TEST_ASSERT(sampler.total_generated() == 1);
+
+  // Resetting with the exact same seed & no penalties must produce the same token cleanly.
+  sampler.reset(opts);
+  TEST_ASSERT(sampler.total_generated() == 0);
+  int t1_repeat = sampler.sample(logits.data());
+  TEST_ASSERT(t1_repeat == t1);
+
+  // Resetting into penalty path across multiple tokens must keep buffers valid & distinct.
+  opts.repeat_penalty = 1.25f;
+  opts.enable_rep_guard = true;
+  sampler.reset(opts);
+  int p1 = sampler.sample(logits.data());
+  int p2 = sampler.sample(logits.data());
+  TEST_ASSERT(p1 >= 0 && p1 < vocab);
+  TEST_ASSERT(p2 >= 0 && p2 < vocab);
+  TEST_ASSERT(sampler.total_generated() == 2);
+}
+
 int main() {
   test_spark_prompt();
   test_chatml_prompt_and_image_helpers();
@@ -348,6 +389,7 @@ int main() {
   test_sampler_thinking_budget();
   test_kv_planner();
   test_sampler_large_vocab_paths();
+  test_sampler_reset_and_streaming_topk();
   std::printf("All clean-room neomind-rkllm-server component unit tests PASSED.\n");
   return 0;
 }
