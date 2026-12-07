@@ -20,7 +20,7 @@
             "top_k": 40,
             "min_p": 0.0,
             "repeat_penalty": 1.05,
-            "notes": "Apache-2.0 · 工具调用评测首选（2026-09 命中率 81%）· 128K 按内存自动封顶",
+            "notes": "Apache-2.0 · Top tool-calling accuracy · 128K auto-capped by RAM",
             "recommended": false
         },
         {
@@ -35,7 +35,7 @@
             "default_ctx": 131072,
             "default_thinking": true,
             "min_ram_mb": 3072,
-            "notes": "长期默认模型 · 思考常开 · 原生 128K（混合 KV 便宜）· LiquidAI 自定义许可，商用需评估",
+            "notes": "Thinking always on · Native 128K hybrid KV · LiquidAI custom license",
             "recommended": false,
             "max_ctx": 131072,
             "temperature": 0.1,
@@ -55,7 +55,7 @@
             "default_ctx": 131072,
             "default_thinking": false,
             "min_ram_mb": 4800,
-            "notes": "16K 下 agent 能力最强 · 自带视觉 · 128K（约 4.2GB KV），建议 4GB+ 内存",
+            "notes": "Strongest agent at 16K · Built-in vision · 128K (~4.2GB KV), 4GB+ RAM",
             "recommended": false,
             "max_ctx": 262144,
             "temperature": 0.7,
@@ -81,7 +81,7 @@
             "default_ctx": 131072,
             "default_thinking": true,
             "min_ram_mb": 5632,
-            "notes": "Google QAT 官方量化 · 自带视觉 · 滑窗 KV 省 内存（128K 约 1.9GB）",
+            "notes": "Google QAT · Built-in vision · Sliding-window KV (~1.9GB at 128K)",
             "recommended": false,
             "max_ctx": 131072,
             "temperature": 1.0,
@@ -107,7 +107,7 @@
             "default_ctx": 131072,
             "default_thinking": true,
             "min_ram_mb": 6144,
-            "notes": "MIT 快速 MoE（激活 1.3B）· 长会话质量有悬崖，适合短会话",
+            "notes": "MIT · Fast MoE (1.3B active) · Best suited for short sessions",
             "recommended": false,
             "max_ctx": 131072,
             "temperature": 1.0,
@@ -129,7 +129,7 @@
             "min_ram_mb": 4096,
             "temperature": 1.0,
             "top_p": 1.0,
-            "notes": "Apache-2.0 中英 agentic（2026-10 评测 82%）· 思考重、解码慢，建议放宽轮次超时",
+            "notes": "Apache-2.0 · Bilingual agentic · Heavy thinking, slower decode",
             "recommended": false
         },
         {
@@ -149,7 +149,7 @@
             "top_p": 0.95,
             "top_k": 0,
             "repeat_penalty": 1.0,
-            "notes": "Apache-2.0 中英 · 混合注意力原生 1M ctx（按内存封顶）· 思考预算可控",
+            "notes": "Apache-2.0 · Bilingual · Hybrid-attention 1M ctx · Thinking budget",
             "recommended": false
         },
         {
@@ -171,7 +171,7 @@
             "top_k": 50,
             "min_p": 0.0,
             "repeat_penalty": 1.1,
-            "notes": "LiquidAI 新一代 · 思考优先 + 平台解析工具调用 · 需运行时 ≥ b11960",
+            "notes": "LiquidAI next-gen · Thinking-first + tool calling · Runtime >= b11960",
             "recommended": false
         },
         {
@@ -191,7 +191,7 @@
             "top_p": 0.95,
             "top_k": 0,
             "repeat_penalty": 1.0,
-            "notes": "Apache-2.0 中英 · 1.7B 轻量 · 混合注意力 1M ctx · 思考预算可控 · 默认推荐",
+            "notes": "Recommended default · Apache-2.0 · 1.7B lightweight · Thinking budget",
             "recommended": true
         },
         {
@@ -210,7 +210,7 @@
             "temperature": 0.1,
             "top_p": 0.95,
             "top_k": 40,
-            "notes": "视觉伴侣（VLM）· 与主模型并行看图 · 常驻约 1.8GB",
+            "notes": "Vision companion (VLM) · Runs alongside main LLM · ~1.8GB RAM",
             "recommended": false,
             "role": "vlm",
             "mmproj": {
@@ -248,7 +248,7 @@
                 "hf_file": "mmproj-LFM3-VL-2B-Q8_0.gguf",
                 "size_bytes": 203031872
             },
-            "notes": "视觉伴侣（VLM）· 思考优先 · 需运行时 ≥ b11960 · Q8 投影仅 203MB",
+            "notes": "Vision companion (VLM) · Thinking-first · Q8 mmproj 203MB · >= b11960",
             "recommended": false
         },
         {
@@ -270,7 +270,7 @@
             "temperature": 0.6,
             "top_p": 0.85,
             "top_k": 20,
-            "notes": "RK1828 NPU 专用 · 64K 上下文 · 最高 100+ tok/s · Apache-2.0",
+            "notes": "RK1828 NPU · 64K ctx · Up to 100+ tok/s · Apache-2.0",
             "recommended": true,
             "files": [
                 {
@@ -326,7 +326,7 @@
             "temperature": 0.1,
             "top_p": 0.95,
             "top_k": 40,
-            "notes": "RK3572 NPU 视觉伴侣（VLM）· 独立并行看图 · 不占 RK1828 显存",
+            "notes": "RK3572 NPU vision companion (VLM) · Parallel image analysis",
             "recommended": false,
             "files": [
                 {
