@@ -1,0 +1,71 @@
+name: build-rknn3-runtime
+
+# Build the clean-room Apache-2.0 neomind-rkllm-server for Rockchip RKNPU3
+# (RK3572 + RK1828) and publish under `rknn3-<version>` on Releases.
+#
+# Licensing discipline:
+#   - Uses ONLY Apache-2.0 `rknn3-model-zoo` headers + tokenizer and MIT `nlohmann/json`
+#   - Links dynamically against `librknn3_api.so` at link time, but packages ONLY
+#     `bin/neomind-rkllm-server`, `THIRD_PARTY_NOTICES.md`, and `LICENSE`.
+#   - Fails the workflow if any proprietary `.so` file slips into the archive.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag version (e.g. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+
+jobs:
+  build-rknn3:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake git tar
+
+      - name: Checkout NeoMind-Runtimes
+        uses: actions/checkout@v4
+
+      - name: Clone Apache-2.0 rknn3-model-zoo
+        run: |
+          git clone --depth 1 https://github.com/airockchip/rknn3-model-zoo.git rknn3-model-zoo
+
+      - name: Configure & build neomind-rkllm-server (Release)
+        run: |
+          cmake -B build-arm64 -S runtimes/rknn/neomind-rkllm-server \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRKNN3_MODEL_ZOO="$PWD/rknn3-model-zoo"
+          cmake --build build-arm64 -j"$(nproc)"
+          ctest --test-dir build-arm64 --output-on-failure
+
+      - name: Package clean-room tarball (strict zero-.so check)
+        run: |
+          mkdir -p pkg/bin
+          cp build-arm64/neomind-rkllm-server pkg/bin/
+          chmod 755 pkg/bin/neomind-rkllm-server
+          strip --strip-unneeded pkg/bin/neomind-rkllm-server
+          cp runtimes/rknn/neomind-rkllm-server/THIRD_PARTY_NOTICES.md pkg/
+          cp runtimes/rknn/neomind-rkllm-server/LICENSE pkg/
+          ASSET="neomind-rkllm-server-${{ inputs.version }}-linux-aarch64-rknn3.tar.gz"
+          tar czf "$ASSET" -C pkg bin/neomind-rkllm-server THIRD_PARTY_NOTICES.md LICENSE
+          if tar -tzf "$ASSET" | grep -q '\.so'; then
+            echo "ERROR: proprietary .so detected inside clean-room archive!" >&2
+            exit 1
+          fi
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          echo "SHA=$(sha256sum "$ASSET" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Publish release rknn3-${{ inputs.version }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "rknn3-${{ inputs.version }}" \
+            "${{ env.ASSET }}" \
+            --repo "${{ github.repository }}" \
+            --title "neomind-rkllm-server ${{ inputs.version }} (RKNN3)" \
+            --notes "Clean-room Apache-2.0 RKNPU3 server (zero Rockchip .so bundled).
+              SHA-256: ${{ env.SHA }}
+              Update RKNN3_RUNTIME_SHA256 in NeoMind and runtimes.json."

@@ -1,0 +1,1575 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "rknn_engine.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <nlohmann/json.hpp>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_FAILURE_STRINGS
+#include "stb_image.h"
+#include "chat_prompt.h"
+
+namespace neomind_rkllm {
+
+namespace {
+
+bool is_rope_tensor_name(const std::string& name) {
+  return name.rfind("rope_cos_cache", 0) == 0 || name.rfind("rope_sin_cache", 0) == 0;
+}
+
+bool equals_ascii_ci(const std::string& a, const char* b) {
+  size_t blen = std::strlen(b);
+  if (a.size() != blen) return false;
+  for (size_t i = 0; i < blen; ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int64_t now_us() {
+  using namespace std::chrono;
+  return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+size_t tensor_elem_size(int dtype) {
+  switch (dtype) {
+    case RKNN3_TENSOR_FLOAT32: return 4;
+    case RKNN3_TENSOR_FLOAT16: return 2;
+    case RKNN3_TENSOR_BFLOAT16: return 2;
+    case RKNN3_TENSOR_INT16:
+    case RKNN3_TENSOR_UINT16: return 2;
+    case RKNN3_TENSOR_INT32:
+    case RKNN3_TENSOR_UINT32: return 4;
+    case RKNN3_TENSOR_INT64:
+    case RKNN3_TENSOR_UINT64: return 8;
+    case RKNN3_TENSOR_INT8:
+    case RKNN3_TENSOR_UINT8:
+    case RKNN3_TENSOR_BOOL: return 1;
+    default: return 0;
+  }
+}
+
+}  // namespace
+
+RknnEngine::~RknnEngine() {
+  shutdown();
+}
+
+void RknnEngine::shutdown() {
+  if (vision_inputs_) {
+    for (int i = 0; i < n_vision_inputs_; ++i) {
+      if (vision_inputs_[i].mem && vision_ctx_) {
+        rknn3_destroy_mem(vision_ctx_, vision_inputs_[i].mem);
+      }
+      std::free(vision_inputs_[i].attr);
+    }
+    std::free(vision_inputs_);
+    vision_inputs_ = nullptr;
+    n_vision_inputs_ = 0;
+  }
+  if (vision_outputs_) {
+    for (int i = 0; i < n_vision_outputs_; ++i) {
+      if (vision_outputs_[i].mem && vision_ctx_) {
+        rknn3_destroy_mem(vision_ctx_, vision_outputs_[i].mem);
+      }
+      std::free(vision_outputs_[i].attr);
+    }
+    std::free(vision_outputs_);
+    vision_outputs_ = nullptr;
+    n_vision_outputs_ = 0;
+  }
+  if (!all_output_tensors_.empty()) {
+    for (auto& ot : all_output_tensors_) {
+      if (ot.mem && ctx_) {
+        rknn3_destroy_mem(ctx_, ot.mem);
+        ot.mem = nullptr;
+      }
+      if (ot.attr) {
+        std::free(ot.attr);
+        ot.attr = nullptr;
+      }
+    }
+    all_output_tensors_.clear();
+    has_output_tensor_ = false;
+  }
+  for (auto* m : shared_internal_mems_) {
+    if (m && ctx_) {
+      rknn3_destroy_mem(ctx_, m);
+    }
+  }
+  shared_internal_mems_.clear();
+  if (vision_ctx_) {
+    rknn3_destroy(vision_ctx_);
+    vision_ctx_ = 0;
+  }
+  has_vision_ = false;
+  if (input_tensors_) {
+    for (int i = 0; i < n_input_tensors_; ++i) {
+      std::free(input_tensors_[i].attr);
+    }
+    std::free(input_tensors_);
+    input_tensors_ = nullptr;
+    n_input_tensors_ = 0;
+  }
+  if (sess_) {
+    rknn3_session_destroy(sess_);
+    sess_ = nullptr;
+  }
+  if (ctx_) {
+    rknn3_destroy(ctx_);
+    ctx_ = 0;
+  }
+  if (tokenizer_) {
+    delete tokenizer_;
+    tokenizer_ = nullptr;
+  }
+  if (embed_fd_ >= 0) {
+    close(embed_fd_);
+    embed_fd_ = -1;
+  }
+  embed_size_ = 0;
+  if (rope_map_ && rope_map_ != MAP_FAILED) {
+    munmap(rope_map_, rope_size_);
+    rope_map_ = nullptr;
+  }
+  if (rope_fd_ >= 0) {
+    close(rope_fd_);
+    rope_fd_ = -1;
+  }
+}
+
+int RknnEngine::load_embedding(const std::string& path) {
+  embed_fd_ = open(path.c_str(), O_RDONLY);
+  if (embed_fd_ < 0) {
+    std::fprintf(stderr, "[engine] failed to open embed file: %s\n", path.c_str());
+    return -1;
+  }
+  struct stat st {};
+  if (fstat(embed_fd_, &st) < 0 || st.st_size <= 0) {
+    std::fprintf(stderr, "[engine] failed to stat embed file: %s\n", path.c_str());
+    return -1;
+  }
+  embed_size_ = static_cast<size_t>(st.st_size);
+  if (vocab_size_ <= 0 || embed_size_ % (static_cast<size_t>(vocab_size_) * sizeof(float16)) != 0) {
+    std::fprintf(stderr, "[engine] embed size mismatch: bytes=%zu vocab=%d\n", embed_size_, vocab_size_);
+    return -1;
+  }
+  embedding_dim_ = static_cast<int>(embed_size_ / (static_cast<size_t>(vocab_size_) * sizeof(float16)));
+  return 0;
+}
+
+int RknnEngine::lookup_embed_row(int32_t tid, void* dst) const {
+  if (embed_fd_ < 0 || tid < 0 || tid >= vocab_size_ || embedding_dim_ <= 0) {
+    return -1;
+  }
+  const size_t row_bytes = static_cast<size_t>(embedding_dim_) * sizeof(float16);
+  const off_t base_off = static_cast<off_t>(tid) * static_cast<off_t>(row_bytes);
+  size_t done = 0;
+  uint8_t* out = static_cast<uint8_t*>(dst);
+  while (done < row_bytes) {
+    ssize_t n = pread(embed_fd_, out + done, row_bytes - done, base_off + static_cast<off_t>(done));
+    if (n <= 0) {
+      return -1;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return 0;
+}
+
+int RknnEngine::load_rope_safetensors(const std::string& path) {
+  rope_fd_ = open(path.c_str(), O_RDONLY);
+  if (rope_fd_ < 0) {
+    std::fprintf(stderr, "[engine] failed to open rope safetensors: %s\n", path.c_str());
+    return -1;
+  }
+  struct stat st {};
+  if (fstat(rope_fd_, &st) < 0 || st.st_size < 16) {
+    std::fprintf(stderr, "[engine] invalid safetensors stat: %s\n", path.c_str());
+    return -1;
+  }
+  rope_size_ = static_cast<size_t>(st.st_size);
+  uint64_t hdr_len = 0;
+  if (read(rope_fd_, &hdr_len, sizeof(hdr_len)) != sizeof(hdr_len) || hdr_len == 0 ||
+      hdr_len > rope_size_ - sizeof(hdr_len)) {
+    std::fprintf(stderr, "[engine] invalid safetensors header length\n");
+    return -1;
+  }
+  rope_map_ = mmap(nullptr, rope_size_, PROT_READ, MAP_PRIVATE, rope_fd_, 0);
+  if (rope_map_ == MAP_FAILED) {
+    std::fprintf(stderr, "[engine] mmap safetensors failed\n");
+    return -1;
+  }
+  madvise(rope_map_, rope_size_, MADV_WILLNEED);
+
+  const char* hdr_json = static_cast<const char*>(rope_map_) + sizeof(hdr_len);
+  const uint8_t* data_base = static_cast<const uint8_t*>(rope_map_) + sizeof(hdr_len) + hdr_len;
+  try {
+    auto j = nlohmann::json::parse(hdr_json, hdr_json + hdr_len);
+    auto meta = nlohmann::json::parse(j.at("__metadata__").at("index").get<std::string>());
+    rope_slices_.resize(rope_names_.size());
+    for (size_t c = 0; c < rope_names_.size(); ++c) {
+      const std::string& tname = rope_names_[c];
+      auto shape = meta.at(tname).at("shape").get<std::vector<int>>();
+      auto offsets = j.at(tname).at("data_offsets").get<std::vector<int64_t>>();
+      rope_slices_[c].dtype = meta.at(tname).at("dtype").get<int>();
+      if (shape.size() != 5 || offsets.size() != 2 || offsets[0] < 0 ||
+          static_cast<size_t>(offsets[1]) > rope_size_ - sizeof(hdr_len) - hdr_len) {
+        std::fprintf(stderr, "[engine] invalid rope tensor shape/offsets for %s\n", tname.c_str());
+        return -1;
+      }
+      for (int d = 0; d < 5; ++d) {
+        rope_slices_[c].shape[d] = shape[static_cast<size_t>(d)];
+      }
+      rope_slices_[c].data = data_base + offsets[0];
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[engine] failed to parse safetensors metadata: %s\n", e.what());
+    return -1;
+  }
+  return 0;
+}
+
+int RknnEngine::init_vision_model(const ServerConfig& cfg, bool use_native, const char* device_id) {
+  rknn3_init_extend ext{};
+  char dev_buf[RKNN3_MAX_DEV_LEN]{};
+  rknn3_init_extend* ext_ptr = nullptr;
+  if (!use_native && device_id && device_id[0] != '\0') {
+    std::strncpy(dev_buf, device_id, sizeof(dev_buf) - 1);
+    ext.device_id = dev_buf;
+    ext_ptr = &ext;
+  }
+
+  int ret = rknn3_init(&vision_ctx_, ext_ptr);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[vision] rknn3_init failed ret=%d\n", ret);
+    return ret;
+  }
+
+  const char* vweight = cfg.vision_weight_path.empty() ? nullptr : cfg.vision_weight_path.c_str();
+  ret = rknn3_load_model_from_path(vision_ctx_, cfg.vision_path.c_str(), vweight);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[vision] rknn3_load_model_from_path failed ret=%d\n", ret);
+    return ret;
+  }
+
+  rknn3_config vrc{};
+  uint32_t vmask = cfg.vision_core_mask;
+  if (vmask == 0) {
+    vmask = use_native ? 0x1u : cfg.core_mask;
+  }
+  vision_core_mask_ = vmask;
+  vrc.run_core_mask = vmask;
+  vrc.user_mem_internal = 1;
+  ret = rknn3_model_init(vision_ctx_, &vrc);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[vision] rknn3_model_init failed ret=%d\n", ret);
+    return ret;
+  }
+  return 0;
+}
+
+int RknnEngine::init_internal_share() {
+  uint32_t core_num_vision = 0;
+  uint32_t core_num_llm = 0;
+  int ret = rknn3_query(vision_ctx_, RKNN3_QUERY_CORE_NUMBER, &core_num_vision, sizeof(core_num_vision));
+  if (ret != RKNN3_SUCCESS || core_num_vision == 0) {
+    std::fprintf(stderr, "[engine] vision RKNN3_QUERY_CORE_NUMBER failed ret=%d n=%u\n", ret, core_num_vision);
+    return ret != RKNN3_SUCCESS ? ret : -1;
+  }
+  ret = rknn3_query(ctx_, RKNN3_QUERY_CORE_NUMBER, &core_num_llm, sizeof(core_num_llm));
+  if (ret != RKNN3_SUCCESS || core_num_llm == 0) {
+    std::fprintf(stderr, "[engine] llm RKNN3_QUERY_CORE_NUMBER failed ret=%d n=%u\n", ret, core_num_llm);
+    return ret != RKNN3_SUCCESS ? ret : -1;
+  }
+
+  std::vector<rknn3_core_mem_size> vis_sizes(core_num_vision);
+  std::vector<rknn3_core_mem_size> llm_sizes(core_num_llm);
+  ret = rknn3_query(vision_ctx_, RKNN3_QUERY_CORE_MEM_SIZE, vis_sizes.data(),
+                    static_cast<uint32_t>(sizeof(rknn3_core_mem_size) * core_num_vision));
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] vision RKNN3_QUERY_CORE_MEM_SIZE failed ret=%d\n", ret);
+    return ret;
+  }
+  ret = rknn3_query(ctx_, RKNN3_QUERY_CORE_MEM_SIZE, llm_sizes.data(),
+                    static_cast<uint32_t>(sizeof(rknn3_core_mem_size) * core_num_llm));
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] llm RKNN3_QUERY_CORE_MEM_SIZE failed ret=%d\n", ret);
+    return ret;
+  }
+
+  std::vector<int> llm_to_vis(core_num_llm, -1);
+  for (uint32_t i = 0; i < core_num_vision; ++i) {
+    for (uint32_t j = 0; j < core_num_llm; ++j) {
+      if (vis_sizes[i].core_id == llm_sizes[j].core_id) {
+        uint64_t sz = std::max(vis_sizes[i].internal_size, llm_sizes[j].internal_size);
+        vis_sizes[i].internal_size = sz;
+        llm_sizes[j].internal_size = sz;
+        llm_to_vis[j] = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+
+  std::vector<rknn3_tensor_mem*> mem_vis(core_num_vision, nullptr);
+  std::vector<rknn3_tensor_mem*> mem_llm(core_num_llm, nullptr);
+  for (uint32_t i = 0; i < core_num_vision; ++i) {
+    rknn3_tensor_mem* m = rknn3_create_mem(ctx_, vis_sizes[i].internal_size,
+                                           vis_sizes[i].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!m) {
+      std::fprintf(stderr, "[engine] rknn3_create_mem shared internal (vision core %d size %llu) failed\n",
+                   vis_sizes[i].core_id, static_cast<unsigned long long>(vis_sizes[i].internal_size));
+      return -1;
+    }
+    mem_vis[i] = m;
+    shared_internal_mems_.push_back(m);
+  }
+  for (uint32_t j = 0; j < core_num_llm; ++j) {
+    if (llm_to_vis[j] >= 0) {
+      mem_llm[j] = mem_vis[static_cast<size_t>(llm_to_vis[j])];
+      continue;
+    }
+    rknn3_tensor_mem* m = rknn3_create_mem(ctx_, llm_sizes[j].internal_size,
+                                           llm_sizes[j].core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!m) {
+      std::fprintf(stderr, "[engine] rknn3_create_mem shared internal (llm core %d size %llu) failed\n",
+                   llm_sizes[j].core_id, static_cast<unsigned long long>(llm_sizes[j].internal_size));
+      return -1;
+    }
+    mem_llm[j] = m;
+    shared_internal_mems_.push_back(m);
+  }
+
+  ret = rknn3_set_internal_mem(vision_ctx_, mem_vis.data(), core_num_vision);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_set_internal_mem(vision) failed ret=%d\n", ret);
+    return ret;
+  }
+  ret = rknn3_set_internal_mem(ctx_, mem_llm.data(), core_num_llm);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_set_internal_mem(llm) failed ret=%d\n", ret);
+    return ret;
+  }
+
+  uint64_t total_shared = 0;
+  for (auto* m : shared_internal_mems_) total_shared += m->size;
+  std::fprintf(stderr, "[engine] shared internal NPU workspace ready: buffers=%zu total_bytes=%llu\n",
+               shared_internal_mems_.size(), static_cast<unsigned long long>(total_shared));
+  return 0;
+}
+
+int RknnEngine::init_vision_io() {
+  rknn3_input_output_num io_num{};
+  int ret = rknn3_query(vision_ctx_, RKNN3_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
+  if (ret != RKNN3_SUCCESS || io_num.n_input < 1 || io_num.n_output < 1) {
+    std::fprintf(stderr, "[vision] invalid vision io_num ret=%d in=%u out=%u\n",
+                 ret, io_num.n_input, io_num.n_output);
+    return ret != RKNN3_SUCCESS ? ret : -1;
+  }
+
+  n_vision_inputs_ = static_cast<int>(io_num.n_input);
+  n_vision_outputs_ = static_cast<int>(io_num.n_output);
+  vision_inputs_ = static_cast<rknn3_tensor*>(std::calloc(static_cast<size_t>(n_vision_inputs_), sizeof(rknn3_tensor)));
+  vision_outputs_ = static_cast<rknn3_tensor*>(std::calloc(static_cast<size_t>(n_vision_outputs_), sizeof(rknn3_tensor)));
+
+  for (int i = 0; i < n_vision_inputs_; ++i) {
+    vision_inputs_[i].attr = static_cast<rknn3_tensor_attr*>(std::calloc(1, sizeof(rknn3_tensor_attr)));
+    vision_inputs_[i].attr->index = static_cast<uint32_t>(i);
+    ret = rknn3_query(vision_ctx_, RKNN3_QUERY_INPUT_ATTR, vision_inputs_[i].attr, sizeof(rknn3_tensor_attr));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[vision] RKNN3_QUERY_INPUT_ATTR[%d] failed ret=%d\n", i, ret);
+      return ret;
+    }
+    vision_inputs_[i].mem = rknn3_create_mem(vision_ctx_, vision_inputs_[i].attr->aligned_size,
+                                             vision_inputs_[i].attr->core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!vision_inputs_[i].mem) {
+      std::fprintf(stderr, "[vision] rknn3_create_mem input[%d] failed\n", i);
+      return -1;
+    }
+  }
+  for (int i = 0; i < n_vision_outputs_; ++i) {
+    vision_outputs_[i].attr = static_cast<rknn3_tensor_attr*>(std::calloc(1, sizeof(rknn3_tensor_attr)));
+    vision_outputs_[i].attr->index = static_cast<uint32_t>(i);
+    ret = rknn3_query(vision_ctx_, RKNN3_QUERY_OUTPUT_ATTR, vision_outputs_[i].attr, sizeof(rknn3_tensor_attr));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[vision] RKNN3_QUERY_OUTPUT_ATTR[%d] failed ret=%d\n", i, ret);
+      return ret;
+    }
+    vision_outputs_[i].mem = rknn3_create_mem(vision_ctx_, vision_outputs_[i].attr->aligned_size,
+                                              vision_outputs_[i].attr->core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!vision_outputs_[i].mem) {
+      std::fprintf(stderr, "[vision] rknn3_create_mem output[%d] failed\n", i);
+      return -1;
+    }
+  }
+
+  const rknn3_tensor_attr* in0 = vision_inputs_[0].attr;
+  vision_layout_ = in0->layout;
+  vision_input_dtype_ = in0->dtype;
+  if (in0->n_dims >= 4 && in0->layout == RKNN3_TENSOR_NCHW) {
+    vision_c_ = static_cast<int>(in0->shape[1]);
+    vision_h_ = static_cast<int>(in0->shape[2]);
+    vision_w_ = static_cast<int>(in0->shape[3]);
+  } else if (in0->n_dims >= 4 && in0->layout == RKNN3_TENSOR_NHWC) {
+    vision_h_ = static_cast<int>(in0->shape[1]);
+    vision_w_ = static_cast<int>(in0->shape[2]);
+    vision_c_ = static_cast<int>(in0->shape[3]);
+  } else {
+    std::fprintf(stderr, "[vision] unsupported input layout=%d n_dims=%u\n", in0->layout, in0->n_dims);
+    return -1;
+  }
+
+  const rknn3_tensor_attr* out0 = vision_outputs_[0].attr;
+  vision_output_elems_ = 1;
+  for (uint32_t d = 0; d < out0->n_dims; ++d) {
+    vision_output_elems_ *= static_cast<size_t>(out0->shape[d]);
+  }
+  if (out0->n_dims >= 3) {
+    vision_n_tokens_ = static_cast<uint64_t>(out0->shape[1]);
+    vision_embed_dim_ = static_cast<uint64_t>(out0->shape[2]);
+  } else if (out0->n_dims == 2) {
+    vision_n_tokens_ = static_cast<uint64_t>(out0->shape[0]);
+    vision_embed_dim_ = static_cast<uint64_t>(out0->shape[1]);
+  } else {
+    std::fprintf(stderr, "[vision] unexpected output n_dims=%u\n", out0->n_dims);
+    return -1;
+  }
+
+  has_vision_ = true;
+  std::fprintf(stderr,
+               "[vision] initialized %dx%dx%d layout=%s dtype=%s -> tokens=%llu dim=%llu core_mask=0x%x\n",
+               vision_w_, vision_h_, vision_c_,
+               rknn3_get_layout_string(vision_layout_),
+               rknn3_get_type_string(vision_input_dtype_),
+               static_cast<unsigned long long>(vision_n_tokens_),
+               static_cast<unsigned long long>(vision_embed_dim_),
+               vision_core_mask_);
+  return 0;
+}
+
+int RknnEngine::encode_image(const std::string& data_uri, std::vector<float16>& out_embeds) {
+  if (!has_vision_ || !vision_ctx_) {
+    return -1;
+  }
+  std::vector<uint8_t> encoded;
+  if (!base64_decode(data_uri, encoded)) {
+    std::fprintf(stderr, "[vision] failed to decode base64 image payload\n");
+    return -1;
+  }
+  int iw = 0, ih = 0, ich = 0;
+  unsigned char* pixels = stbi_load_from_memory(
+      encoded.data(), static_cast<int>(encoded.size()), &iw, &ih, &ich, 3);
+  if (!pixels || iw <= 0 || ih <= 0) {
+    std::fprintf(stderr, "[vision] stbi_load_from_memory failed\n");
+    if (pixels) stbi_image_free(pixels);
+    return -1;
+  }
+
+  std::vector<uint8_t> resized(static_cast<size_t>(vision_w_) * static_cast<size_t>(vision_h_) * 3u);
+  resize_rgb_bilinear(pixels, iw, ih, resized.data(), vision_w_, vision_h_);
+  stbi_image_free(pixels);
+
+  const size_t plane = static_cast<size_t>(vision_w_) * static_cast<size_t>(vision_h_);
+  if (vision_input_dtype_ == RKNN3_TENSOR_UINT8) {
+    uint8_t* dst = static_cast<uint8_t*>(vision_inputs_[0].mem->virt_addr);
+    if (vision_layout_ == RKNN3_TENSOR_NHWC) {
+      std::memcpy(dst, resized.data(), plane * 3u);
+    } else {
+      for (size_t i = 0; i < plane; ++i) {
+        dst[i] = resized[i * 3u + 0];
+        dst[plane + i] = resized[i * 3u + 1];
+        dst[2u * plane + i] = resized[i * 3u + 2];
+      }
+    }
+  } else if (vision_input_dtype_ == RKNN3_TENSOR_FLOAT16) {
+    float16* dst = static_cast<float16*>(vision_inputs_[0].mem->virt_addr);
+    if (vision_layout_ == RKNN3_TENSOR_NHWC) {
+      for (size_t i = 0; i < plane * 3u; ++i) {
+        dst[i] = fp32_to_fp16(static_cast<float>(resized[i]));
+      }
+    } else {
+      for (size_t i = 0; i < plane; ++i) {
+        dst[i] = fp32_to_fp16(static_cast<float>(resized[i * 3u + 0]));
+        dst[plane + i] = fp32_to_fp16(static_cast<float>(resized[i * 3u + 1]));
+        dst[2u * plane + i] = fp32_to_fp16(static_cast<float>(resized[i * 3u + 2]));
+      }
+    }
+  } else {
+    std::fprintf(stderr, "[vision] unsupported input dtype=%d\n", vision_input_dtype_);
+    return -1;
+  }
+
+  for (int i = 0; i < n_vision_inputs_; ++i) {
+    int ret = rknn3_mem_sync(vision_ctx_, vision_inputs_[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+    if (ret != RKNN3_SUCCESS) {
+      return ret;
+    }
+  }
+  int ret = rknn3_run(vision_ctx_, vision_inputs_, n_vision_inputs_, vision_outputs_, n_vision_outputs_);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[vision] rknn3_run failed ret=%d\n", ret);
+    return ret;
+  }
+  for (int i = 0; i < n_vision_outputs_; ++i) {
+    ret = rknn3_mem_sync(vision_ctx_, vision_outputs_[i].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    if (ret != RKNN3_SUCCESS) {
+      return ret;
+    }
+  }
+
+  const size_t n_elems = vision_output_elems_;
+  const size_t base_off = out_embeds.size();
+  out_embeds.resize(base_off + n_elems);
+  std::memcpy(out_embeds.data() + base_off,
+              vision_outputs_[0].mem->virt_addr,
+              n_elems * sizeof(float16));
+  if (const char* fix_path = std::getenv("NEOMIND_RKLLM_VISION_FP16_FIXTURE")) {
+    if (fix_path[0] != '\0') {
+      FILE* ff = std::fopen(fix_path, "rb");
+      if (ff) {
+        size_t got = std::fread(out_embeds.data() + base_off, sizeof(float16), n_elems, ff);
+        std::fclose(ff);
+        std::fprintf(stderr, "[vision] loaded %zu/%zu FP16 embeds from fixture %s\n",
+                     got, n_elems, fix_path);
+      }
+    }
+  }
+  {
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+      uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+      uint32_t e = (h >> 10) & 0x1fu;
+      uint32_t m = h & 0x03ffu;
+      uint32_t f = 0;
+      if (e == 0) {
+        if (m == 0) {
+          f = s;
+        } else {
+          int shift = 112;
+          while ((m & 0x0400u) == 0) { m <<= 1; --shift; }
+          f = s | (static_cast<uint32_t>(shift + 1) << 23) | ((m & 0x03ffu) << 13);
+        }
+      } else if (e == 31) {
+        f = s | 0x7f800000u | (m << 13);
+      } else {
+        f = s | ((e + 112u) << 23) | (m << 13);
+      }
+      float out = 0.0f;
+      std::memcpy(&out, &f, sizeof(out));
+      return out;
+    };
+    const uint16_t* raw = reinterpret_cast<const uint16_t*>(out_embeds.data() + base_off);
+    size_t nonzero = 0;
+    float min_v = 0.0f, max_v = 0.0f;
+    bool first = true;
+    for (size_t i = 0; i < n_elems; ++i) {
+      float v = fp16_to_f32(raw[i]);
+      if (v != 0.0f) ++nonzero;
+      if (first) { min_v = max_v = v; first = false; }
+      else { min_v = std::min(min_v, v); max_v = std::max(max_v, v); }
+    }
+    std::fprintf(stderr, "[vision] encoded %dx%d -> elems=%zu nonzero=%zu min=%.3f max=%.3f\n",
+                 iw, ih, n_elems, nonzero, min_v, max_v);
+    if (nonzero == 0) {
+      std::fprintf(stderr,
+                   "[vision] WARNING: vision encoder output is all zeros — verify --vision-weight <file.weight> is supplied if this .rknn requires external weights\n");
+    }
+  }
+  return 0;
+}
+
+int RknnEngine::init(const ServerConfig& cfg) {
+  cfg_ = cfg;
+
+  use_native_device_ = equals_ascii_ci(cfg_.device_id, "native");
+  rknn3_devices devs{};
+  int ret = RKNN3_SUCCESS;
+  if (!use_native_device_) {
+    ret = rknn3_find_devices(&devs);
+    if (ret != RKNN3_SUCCESS || devs.n_devices == 0) {
+      std::fprintf(stderr, "[engine] no external RKNN3 PCIe/network devices (ret=%d n=%u); falling back to native /dev/rknpu3\n",
+                   ret, devs.n_devices);
+      use_native_device_ = true;
+    }
+  }
+
+  rknn3_init_extend ext{};
+  char dev_buf[RKNN3_MAX_DEV_LEN]{};
+  rknn3_init_extend* ext_ptr = nullptr;
+  if (!use_native_device_) {
+    resolved_device_id_ = devs.devices[0].id;
+    if (!cfg_.device_id.empty()) {
+      for (uint32_t i = 0; i < devs.n_devices; ++i) {
+        if (cfg_.device_id == devs.devices[i].id) {
+          resolved_device_id_ = devs.devices[i].id;
+          break;
+        }
+      }
+    }
+    std::strncpy(dev_buf, resolved_device_id_.c_str(), sizeof(dev_buf) - 1);
+    ext.device_id = dev_buf;
+    ext_ptr = &ext;
+    std::fprintf(stderr, "[engine] using RKNN3 PCIe/remote device: %s\n", resolved_device_id_.c_str());
+  } else {
+    resolved_device_id_ = "native";
+    std::fprintf(stderr, "[engine] using RKNN3 native on-chip device (/dev/rknpu3)\n");
+  }
+
+  ret = rknn3_init(&ctx_, ext_ptr);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_init failed ret=%d\n", ret);
+    return ret;
+  }
+
+  const char* lweight = cfg_.weight_path.empty() ? nullptr : cfg_.weight_path.c_str();
+  ret = rknn3_load_model_from_path(ctx_, cfg_.model_path.c_str(), lweight);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_load_model_from_path failed ret=%d\n", ret);
+    return ret;
+  }
+
+  if (!cfg_.vision_path.empty()) {
+    ret = init_vision_model(cfg_, use_native_device_,
+                            use_native_device_ ? nullptr : resolved_device_id_.c_str());
+    if (ret != 0) {
+      std::fprintf(stderr, "[engine] init_vision_model failed ret=%d\n", ret);
+      return ret;
+    }
+  }
+
+  rknn3_config rc{};
+  llm_core_mask_ = (use_native_device_ && !cfg_.core_mask_explicit) ? 0x1u : cfg_.core_mask;
+  rc.run_core_mask = llm_core_mask_;
+  rc.user_mem_internal = cfg_.vision_path.empty() ? 0 : 1;
+  ret = rknn3_model_init(ctx_, &rc);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_model_init failed ret=%d\n", ret);
+    return ret;
+  }
+
+  if (!cfg_.vision_path.empty()) {
+    ret = init_internal_share();
+    if (ret != 0) {
+      std::fprintf(stderr, "[engine] init_internal_share failed ret=%d\n", ret);
+      return ret;
+    }
+    ret = init_vision_io();
+    if (ret != 0) {
+      std::fprintf(stderr, "[engine] init_vision_io failed ret=%d\n", ret);
+      return ret;
+    }
+  }
+
+  ret = rknn3_query(ctx_, RKNN3_QUERY_LLM_CONFIG, &llm_cfg_, sizeof(llm_cfg_));
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] RKNN3_QUERY_LLM_CONFIG failed ret=%d\n", ret);
+    return ret;
+  }
+  max_ctx_ = cfg_.max_context_len > 0
+                 ? std::min(cfg_.max_context_len, static_cast<int>(llm_cfg_.max_ctx_len))
+                 : static_cast<int>(llm_cfg_.max_ctx_len);
+  std::fprintf(stderr, "[engine] model_type=%s model_max_ctx=%d serving_ctx=%d rope_host=%d\n",
+               llm_cfg_.model_type ? llm_cfg_.model_type : "?",
+               llm_cfg_.max_ctx_len, max_ctx_, llm_cfg_.rope_cache_host_storage);
+
+  rknn3_input_output_num io_num{};
+  ret = rknn3_query(ctx_, RKNN3_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
+  if (ret != RKNN3_SUCCESS || io_num.n_output == 0) {
+    std::fprintf(stderr, "[engine] RKNN3_QUERY_IN_OUT_NUM failed ret=%d\n", ret);
+    return ret != RKNN3_SUCCESS ? ret : -1;
+  }
+
+  std::vector<rknn3_tensor_attr> out_attrs(io_num.n_output);
+  uint32_t chosen_out_idx = 0;
+  detected_logits_name_.clear();
+  for (uint32_t oi = 0; oi < io_num.n_output; ++oi) {
+    out_attrs[oi].index = oi;
+    ret = rknn3_query(ctx_, RKNN3_QUERY_OUTPUT_ATTR, &out_attrs[oi], sizeof(rknn3_tensor_attr));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[engine] RKNN3_QUERY_OUTPUT_ATTR[%u] failed ret=%d\n", oi, ret);
+      return ret;
+    }
+    if (detected_logits_name_.empty()) {
+      detected_logits_name_ = out_attrs[oi].name;
+      chosen_out_idx = oi;
+    }
+    if (!cfg_.logits_name.empty() && cfg_.logits_name == out_attrs[oi].name) {
+      detected_logits_name_ = out_attrs[oi].name;
+      chosen_out_idx = oi;
+    } else if (cfg_.logits_name.empty() &&
+               (std::strcmp(out_attrs[oi].name, "logits_gathered") == 0 ||
+                std::strcmp(out_attrs[oi].name, "logits") == 0)) {
+      detected_logits_name_ = out_attrs[oi].name;
+      chosen_out_idx = oi;
+    }
+  }
+  if (!cfg_.logits_name.empty() && detected_logits_name_ != cfg_.logits_name) {
+    detected_logits_name_ = cfg_.logits_name;
+  }
+  if (detected_logits_name_.empty()) {
+    detected_logits_name_ = "logits";
+  }
+
+  all_output_tensors_.clear();
+  state_idx_by_output_.assign(io_num.n_output, -1);
+  recurrent_states_.clear();
+
+  auto make_output_tensor = [&](uint32_t oidx) -> int {
+    rknn3_tensor t{};
+    t.attr = static_cast<rknn3_tensor_attr*>(std::calloc(1, sizeof(rknn3_tensor_attr)));
+    *t.attr = out_attrs[oidx];
+    t.attr->index = oidx;
+    t.mem = rknn3_create_mem(ctx_, t.attr->aligned_size, t.attr->core_id, RKNN3_FLAG_MEMORY_CACHEABLE);
+    if (!t.mem) {
+      std::free(t.attr);
+      return -1;
+    }
+    all_output_tensors_.push_back(t);
+    return 0;
+  };
+
+  if (make_output_tensor(chosen_out_idx) != 0) {
+    std::fprintf(stderr, "[engine] rknn3_create_mem for output logits failed\n");
+    return -1;
+  }
+  has_output_tensor_ = true;
+
+  n_input_tensors_ = static_cast<int>(io_num.n_input);
+  input_tensors_ = static_cast<rknn3_tensor*>(std::calloc(static_cast<size_t>(n_input_tensors_), sizeof(rknn3_tensor)));
+  rope_idx_by_tensor_.assign(static_cast<size_t>(n_input_tensors_), -1);
+  state_idx_by_input_.assign(static_cast<size_t>(n_input_tensors_), -1);
+  pos_ids_input_idx_ = -1;
+  rope_names_.clear();
+  ext_input_idx_.clear();
+
+  for (int i = 0; i < n_input_tensors_; ++i) {
+    input_tensors_[i].attr = static_cast<rknn3_tensor_attr*>(std::calloc(1, sizeof(rknn3_tensor_attr)));
+    input_tensors_[i].attr->index = static_cast<uint32_t>(i);
+    ret = rknn3_query(ctx_, RKNN3_QUERY_INPUT_ATTR, input_tensors_[i].attr, sizeof(rknn3_tensor_attr));
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[engine] RKNN3_QUERY_INPUT_ATTR[%d] failed ret=%d\n", i, ret);
+      return ret;
+    }
+    const char* iname = input_tensors_[i].attr->name;
+    if (llm_cfg_.rope_cache_host_storage && is_rope_tensor_name(iname)) {
+      int ridx = static_cast<int>(rope_names_.size());
+      rope_names_.push_back(iname);
+      ext_input_idx_.push_back(i);
+      rope_idx_by_tensor_[static_cast<size_t>(i)] = ridx;
+    } else if (std::strcmp(iname, "position_ids") == 0) {
+      pos_ids_input_idx_ = i;
+      ext_input_idx_.push_back(i);
+    } else {
+      std::string wanted_out = std::string(iname) + "_out";
+      for (uint32_t oi = 0; oi < io_num.n_output; ++oi) {
+        if (oi == chosen_out_idx) continue;
+        if (wanted_out == out_attrs[oi].name) {
+          if (make_output_tensor(oi) != 0) {
+            std::fprintf(stderr, "[engine] rknn3_create_mem failed for output %s\n", out_attrs[oi].name);
+            return -1;
+          }
+          RecurrentState rs;
+          rs.input_idx = i;
+          rs.output_idx = static_cast<int>(oi);
+          rs.in_name = iname;
+          rs.out_name = out_attrs[oi].name;
+          const rknn3_tensor_attr* in_attr = input_tensors_[i].attr;
+          const rknn3_tensor_attr& out_attr = out_attrs[oi];
+          if (out_attr.layout == RKNN3_TENSOR_NCHW && out_attr.n_dims == 4 &&
+              in_attr->layout == RKNN3_TENSOR_NC1HWC2 && in_attr->n_dims == 5 &&
+              in_attr->shape[0] == out_attr.shape[0] &&
+              in_attr->shape[2] == out_attr.shape[2] &&
+              in_attr->shape[3] == out_attr.shape[3] &&
+              in_attr->shape[1] * in_attr->shape[4] == out_attr.shape[1] &&
+              in_attr->dtype == out_attr.dtype) {
+            rs.transpose_nchw_to_nc1hwc2 = true;
+            rs.c1 = static_cast<size_t>(in_attr->shape[1]);
+            rs.c2 = static_cast<size_t>(in_attr->shape[4]);
+            rs.hw = static_cast<size_t>(in_attr->shape[2]) * static_cast<size_t>(in_attr->shape[3]);
+            size_t es = tensor_elem_size(in_attr->dtype);
+            rs.elem_bytes = (es > 0) ? es : 2;
+          }
+          const size_t buf_sz = std::max<size_t>(
+              static_cast<size_t>(in_attr->aligned_size),
+              static_cast<size_t>(all_output_tensors_.back().mem->size));
+          rs.buf.assign(buf_sz, 0);
+          int sidx = static_cast<int>(recurrent_states_.size());
+          recurrent_states_.push_back(std::move(rs));
+          state_idx_by_input_[static_cast<size_t>(i)] = sidx;
+          state_idx_by_output_[oi] = sidx;
+          ext_input_idx_.push_back(i);
+          break;
+        }
+      }
+    }
+  }
+
+  if (llm_cfg_.rope_cache_host_storage) {
+    if (rope_names_.empty()) {
+      std::fprintf(stderr, "[engine] rope_host=1 but no rope input tensors found\n");
+      return -1;
+    }
+    if (load_rope_safetensors(cfg_.rope_safetensors_path) != 0) {
+      return -1;
+    }
+  }
+
+  if (pos_ids_input_idx_ >= 0) {
+    const rknn3_tensor_attr* pa = input_tensors_[pos_ids_input_idx_].attr;
+    if (pa && pa->n_dims > 0 && pa->shape[pa->n_dims - 1] > 0) {
+      prefill_chunk_len_ = static_cast<int>(pa->shape[pa->n_dims - 1]);
+    }
+  }
+
+  std::fprintf(stderr, "[engine] output logits=%s (idx=%u) ext_inputs=%zu (rope=%zu pos_ids=%d recurrent=%zu prefill_chunk=%d)\n",
+               detected_logits_name_.c_str(), chosen_out_idx, ext_input_idx_.size(),
+               rope_names_.size(), pos_ids_input_idx_, recurrent_states_.size(), prefill_chunk_len_);
+
+  tokenizer_ = new Tokenizer(TOKENIZER_BACKEND_LLAMA, cfg_.tokenizer_path.c_str());
+  if (!tokenizer_ || !tokenizer_->GetVocabInfo(&vocab_) || vocab_.vocab_size <= 0) {
+    std::fprintf(stderr, "[engine] failed to load tokenizer: %s\n", cfg_.tokenizer_path.c_str());
+    return -1;
+  }
+  vocab_size_ = vocab_.vocab_size;
+  for (int i = 0; i < vocab_.n_special_eos_id; ++i) {
+    eos_ids_.push_back(vocab_.special_eos_id[i]);
+  }
+  for (int i = 0; i < vocab_size_; ++i) {
+    if (tokenizer_->TokenToPiece(i) == "</think>") {
+      think_close_id_ = i;
+      break;
+    }
+  }
+  {
+    std::vector<int32_t> id_open = tokenize_piece("<image_id>", true);
+    std::vector<int32_t> id_close = tokenize_piece("</image_id>", true);
+    has_image_id_tag_ = (id_open.size() == 1 && id_close.size() == 1);
+    std::vector<int32_t> th_open = tokenize_piece("<think>", true);
+    std::vector<int32_t> th_close = tokenize_piece("</think>", true);
+    has_think_tags_ = (th_open.size() == 1 && th_close.size() == 1);
+    if (has_think_tags_ && think_close_id_ < 0) {
+      think_close_id_ = th_close[0];
+    }
+  }
+  std::fprintf(stderr,
+               "[engine] vocab=%d linefeed_id=%d think_close_id=%d eos_count=%zu image_id_tag=%d think_tags=%d\n",
+               vocab_size_, vocab_.linefeed_id, think_close_id_, eos_ids_.size(),
+               has_image_id_tag_ ? 1 : 0, has_think_tags_ ? 1 : 0);
+
+  if (load_embedding(cfg_.embed_path) != 0) {
+    return -1;
+  }
+  std::fprintf(stderr, "[engine] embed_dim=%d mmap_bytes=%zu\n", embedding_dim_, embed_size_);
+
+  rknn3_llm_param params{};
+  params.logits_name = const_cast<char*>(detected_logits_name_.c_str());
+  params.max_context_len = max_ctx_;
+  params.sampling_param.top_k = 1;
+  params.sampling_param.top_p = 0.9f;
+  params.sampling_param.temperature = 1.0f;
+  params.sampling_param.repeat_penalty = 1.0f;
+  params.vocab_info.vocab_size = vocab_size_;
+  params.vocab_info.n_special_bos_id = vocab_.n_special_bos_id;
+  params.vocab_info.n_special_eos_id = vocab_.n_special_eos_id;
+  params.vocab_info.linefeed_id = vocab_.linefeed_id;
+  params.vocab_info.ignore_eos_token = 0;
+  std::memcpy(params.vocab_info.special_bos_id, vocab_.special_bos_id, sizeof(vocab_.special_bos_id));
+  std::memcpy(params.vocab_info.special_eos_id, vocab_.special_eos_id, sizeof(vocab_.special_eos_id));
+
+  sess_ = rknn3_session_init(ctx_, &params, 1);
+  if (!sess_) {
+    std::fprintf(stderr, "[engine] rknn3_session_init failed\n");
+    return -1;
+  }
+
+  RKLLMCallback cb{};
+  cb.result_callback = cb_result;
+  cb.result_userdata = this;
+  cb.sampling_callback = cb_sampling;
+  cb.sampling_userdata = this;
+  cb.tokenizer_callback = cb_tokenizer;
+  cb.tokenizer_userdata = this;
+  cb.embed_callback = cb_embed;
+  cb.embed_userdata = this;
+  cb.output_callback = cb_output;
+  cb.output_userdata = this;
+  cb.output_tensors = all_output_tensors_.data();
+  cb.n_output_tensors = static_cast<uint32_t>(all_output_tensors_.size());
+  cb.input_callback = cb_input;
+  cb.input_userdata = this;
+  if (!ext_input_idx_.empty()) {
+    cb.input_tensors_index = ext_input_idx_.data();
+    cb.n_input_tensors = static_cast<uint32_t>(ext_input_idx_.size());
+  }
+  ret = rknn3_session_set_callback(sess_, &cb);
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_session_set_callback failed ret=%d\n", ret);
+    return ret;
+  }
+
+  // Clear runtime auto-wrapping once; we pass exact token sequences formatted by SparkPrompt.
+  ret = rknn3_session_set_chat_template(sess_, "", "", "");
+  if (ret != RKNN3_SUCCESS) {
+    std::fprintf(stderr, "[engine] rknn3_session_set_chat_template failed ret=%d\n", ret);
+    return ret;
+  }
+
+  if (cfg_.kv_enable && cfg_.ckpt_interval > 0 && max_ctx_ > cfg_.ckpt_start + cfg_.ckpt_interval) {
+    rknn3_kvcache_policy_param kvp{};
+    kvp.save_checkpoint.checkpoint_start_pos = cfg_.ckpt_start;
+    kvp.save_checkpoint.checkpoint_interval = cfg_.ckpt_interval;
+    int64_t room = static_cast<int64_t>(max_ctx_) - cfg_.ckpt_start;
+    int64_t max_cnt = room / cfg_.ckpt_interval;
+    int64_t want = (cfg_.ckpt_count > 0 && cfg_.ckpt_count < max_cnt) ? cfg_.ckpt_count : max_cnt;
+    kvp.save_checkpoint.max_checkpoint_count = want;
+    kvp.save_checkpoint.checkpoint_tail_overwrite = cfg_.ckpt_tail_overwrite;
+    ret = rknn3_session_set_kvcache_policy(sess_, RKNN3_KVCACHE_POLICY_SAVE_CHECKPOINT, &kvp);
+    if (ret != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[engine] warning: set_kvcache_policy(SAVE_CHECKPOINT) ret=%d\n", ret);
+    } else {
+      std::fprintf(stderr, "[engine] kvcache checkpoint policy enabled: start=%d interval=%d count=%lld overwrite=%d\n",
+                   cfg_.ckpt_start, cfg_.ckpt_interval, static_cast<long long>(want),
+                   cfg_.ckpt_tail_overwrite ? 1 : 0);
+    }
+  }
+
+  if (!cfg_.audio_path.empty()) {
+    std::fprintf(stderr, "[engine] note: --audio %s registered (reserved hook; audio encoder not active yet)\n",
+                 cfg_.audio_path.c_str());
+  }
+
+  if (cfg_.chat_format == "chatml") {
+    uses_chatml_ = true;
+  } else if (cfg_.chat_format == "spark") {
+    uses_chatml_ = false;
+  } else {
+    bool bos_im_start = (vocab_.n_special_bos_id > 0 &&
+                         tokenizer_->TokenToPiece(vocab_.special_bos_id[0]) == "<|im_start|>");
+    uses_chatml_ = bos_im_start || has_vision_;
+  }
+  std::fprintf(stderr, "[engine] chat_format=%s has_vision=%d\n",
+               uses_chatml_ ? "chatml" : "spark", has_vision_ ? 1 : 0);
+
+  return 0;
+}
+
+std::vector<int32_t> RknnEngine::tokenize_text(const std::string& text) const {
+  int cap = static_cast<int>(text.size()) + 64;
+  std::vector<int32_t> ids(static_cast<size_t>(cap));
+  int n = tokenizer_->Tokenize(text.c_str(), static_cast<int32_t>(text.size()), ids.data(), cap);
+  if (n < 0) {
+    return {};
+  }
+  ids.resize(static_cast<size_t>(n));
+  return ids;
+}
+
+std::vector<int32_t> RknnEngine::tokenize_piece(const std::string& text, bool strip_bos) const {
+  std::vector<int32_t> ids = tokenize_text(text);
+  if (strip_bos && !ids.empty() && vocab_.n_special_bos_id > 0 &&
+      ids[0] == vocab_.special_bos_id[0]) {
+    std::string bos_piece = tokenizer_->TokenToPiece(ids[0]);
+    if (bos_piece.empty() || text.rfind(bos_piece, 0) != 0) {
+      ids.erase(ids.begin());
+    }
+  }
+  return ids;
+}
+
+std::vector<int32_t> RknnEngine::tokenize_for_api(const std::string& text, bool add_special) const {
+  std::lock_guard<std::mutex> lk(tok_mu_);
+  if (!tokenizer_ || text.empty()) {
+    return {};
+  }
+  return add_special ? tokenize_text(text) : tokenize_piece(text, true);
+}
+
+std::string RknnEngine::detokenize_for_api(std::vector<int32_t> tokens) const {
+  std::lock_guard<std::mutex> lk(tok_mu_);
+  if (!tokenizer_ || tokens.empty()) {
+    return "";
+  }
+  return tokenizer_->Decode(tokens.data(), static_cast<int32_t>(tokens.size()));
+}
+
+int RknnEngine::cb_tokenizer(void* ud, const char* text, int32_t text_len, int32_t* tokens, int32_t max_tokens) {
+  auto* self = static_cast<RknnEngine*>(ud);
+  return self->tokenizer_->Tokenize(text, text_len, tokens, max_tokens);
+}
+
+int RknnEngine::cb_embed(void* ud, int32_t* tokens, uint64_t num_tokens, void* embed, uint64_t len) {
+  auto* self = static_cast<RknnEngine*>(ud);
+  const uint64_t row_bytes = static_cast<uint64_t>(self->embedding_dim_) * sizeof(float16);
+  if (len != num_tokens * row_bytes) {
+    return -1;
+  }
+  for (uint64_t i = 0; i < num_tokens; ++i) {
+    if (self->lookup_embed_row(tokens[i], static_cast<uint8_t*>(embed) + i * row_bytes) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+int RknnEngine::cb_output(void* ud, rknn3_tensor* out_tensors, uint32_t n_out, LLMOutputCallbackState state) {
+  auto* self = static_cast<RknnEngine*>(ud);
+  (void)state;
+  for (uint32_t k = 0; k < n_out; ++k) {
+    if (!out_tensors[k].attr || !out_tensors[k].mem || !out_tensors[k].mem->virt_addr) continue;
+    int sidx = -1;
+    const uint32_t oidx = out_tensors[k].attr->index;
+    if (oidx < self->state_idx_by_output_.size()) {
+      sidx = self->state_idx_by_output_[oidx];
+    }
+    if (sidx < 0) {
+      for (size_t s = 0; s < self->recurrent_states_.size(); ++s) {
+        if (self->recurrent_states_[s].out_name == out_tensors[k].attr->name) {
+          sidx = static_cast<int>(s);
+          break;
+        }
+      }
+    }
+    if (sidx < 0 || static_cast<size_t>(sidx) >= self->recurrent_states_.size()) continue;
+    rknn3_mem_sync(self->ctx_, out_tensors[k].mem, RKNN3_MEMORY_SYNC_FROM_DEVICE);
+    RecurrentState& rs = self->recurrent_states_[static_cast<size_t>(sidx)];
+    if (rs.transpose_nchw_to_nc1hwc2 && rs.elem_bytes == 2 &&
+        rs.buf.size() >= rs.c1 * rs.hw * rs.c2 * 2 &&
+        static_cast<size_t>(out_tensors[k].mem->size) >= rs.c1 * rs.c2 * rs.hw * 2) {
+      const uint16_t* src = static_cast<const uint16_t*>(out_tensors[k].mem->virt_addr);
+      uint16_t* dst = reinterpret_cast<uint16_t*>(rs.buf.data());
+      if (rs.c2 == 16) {
+        constexpr size_t kTile = 64;
+        alignas(64) uint16_t tile[16][kTile];
+        for (size_t c1 = 0; c1 < rs.c1; ++c1) {
+          const uint16_t* sbase = src + c1 * 16 * rs.hw;
+          uint16_t* dbase = dst + c1 * rs.hw * 16;
+          for (size_t hw0 = 0; hw0 < rs.hw; hw0 += kTile) {
+            const size_t cnt = std::min(kTile, rs.hw - hw0);
+            for (size_t c2 = 0; c2 < 16; ++c2) {
+              std::memcpy(tile[c2], sbase + c2 * rs.hw + hw0, cnt * sizeof(uint16_t));
+            }
+            for (size_t j = 0; j < cnt; ++j) {
+              uint16_t* drow = dbase + (hw0 + j) * 16;
+              for (size_t c2 = 0; c2 < 16; ++c2) {
+                drow[c2] = tile[c2][j];
+              }
+            }
+          }
+        }
+      } else {
+        for (size_t c1 = 0; c1 < rs.c1; ++c1) {
+          const uint16_t* sbase = src + c1 * rs.c2 * rs.hw;
+          uint16_t* dbase = dst + c1 * rs.hw * rs.c2;
+          for (size_t hw = 0; hw < rs.hw; ++hw) {
+            uint16_t* drow = dbase + hw * rs.c2;
+            for (size_t c2 = 0; c2 < rs.c2; ++c2) {
+              drow[c2] = sbase[c2 * rs.hw + hw];
+            }
+          }
+        }
+      }
+    } else {
+      const size_t nbytes = std::min(rs.buf.size(), static_cast<size_t>(out_tensors[k].mem->size));
+      if (nbytes > 0) {
+        std::memcpy(rs.buf.data(), out_tensors[k].mem->virt_addr, nbytes);
+      }
+    }
+  }
+  return 0;
+}
+
+int RknnEngine::cb_input(void* ud, rknn3_tensor* in_tensors, uint32_t n_in, LLMInputCallbackParam param) {
+  auto* self = static_cast<RknnEngine*>(ud);
+  for (uint32_t i = 0; i < n_in; ++i) {
+    const rknn3_tensor_attr* attr = in_tensors[i].attr;
+    if (!attr || !in_tensors[i].mem || !in_tensors[i].mem->virt_addr) continue;
+
+    if (static_cast<int>(attr->index) == self->pos_ids_input_idx_ ||
+        std::strcmp(attr->name, "position_ids") == 0) {
+      if (attr->n_dims == 0) return -1;
+      const uint32_t seq = attr->shape[attr->n_dims - 1];
+      if (seq == 0) return -1;
+      size_t outer = 1;
+      for (uint32_t d = 0; d + 1 < attr->n_dims; ++d) {
+        outer *= static_cast<size_t>(attr->shape[d]);
+      }
+      const int64_t base_pos = std::max<int64_t>(0, param.pos);
+      if (attr->dtype == RKNN3_TENSOR_INT64) {
+        if (static_cast<size_t>(in_tensors[i].mem->size) < outer * seq * sizeof(int64_t)) return -1;
+        auto* dst = static_cast<int64_t*>(in_tensors[i].mem->virt_addr);
+        for (size_t o = 0; o < outer; ++o) {
+          for (uint32_t t = 0; t < seq; ++t) {
+            dst[o * seq + t] = base_pos + static_cast<int64_t>(t);
+          }
+        }
+      } else if (attr->dtype == RKNN3_TENSOR_INT32) {
+        if (static_cast<size_t>(in_tensors[i].mem->size) < outer * seq * sizeof(int32_t)) return -1;
+        auto* dst = static_cast<int32_t*>(in_tensors[i].mem->virt_addr);
+        for (size_t o = 0; o < outer; ++o) {
+          for (uint32_t t = 0; t < seq; ++t) {
+            dst[o * seq + t] = static_cast<int32_t>(base_pos + static_cast<int64_t>(t));
+          }
+        }
+      } else {
+        return -1;
+      }
+      rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+      continue;
+    }
+
+    if (attr->index < self->state_idx_by_input_.size() &&
+        self->state_idx_by_input_[attr->index] >= 0) {
+      const int sidx = self->state_idx_by_input_[attr->index];
+      const RecurrentState& rs = self->recurrent_states_[static_cast<size_t>(sidx)];
+      const size_t nbytes = std::min(rs.buf.size(), static_cast<size_t>(in_tensors[i].mem->size));
+      if (nbytes > 0) {
+        std::memcpy(in_tensors[i].mem->virt_addr, rs.buf.data(), nbytes);
+        rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+      }
+      continue;
+    }
+
+    int c = -1;
+    if (attr->index < self->rope_idx_by_tensor_.size()) {
+      c = self->rope_idx_by_tensor_[attr->index];
+    }
+    if (c < 0) {
+      for (size_t k = 0; k < self->rope_names_.size(); ++k) {
+        if (std::strcmp(attr->name, self->rope_names_[k].c_str()) == 0) {
+          c = static_cast<int>(k);
+          break;
+        }
+      }
+    }
+    if (c < 0 || static_cast<size_t>(c) >= self->rope_slices_.size()) {
+      continue;
+    }
+    if (attr->n_dims < 5) {
+      return -1;
+    }
+    const RopeTensorSlice& cache = self->rope_slices_[static_cast<size_t>(c)];
+    const int input_w = static_cast<int>(attr->shape[3]);
+    if (param.pos < 0 || input_w <= 0 || param.pos >= cache.shape[3]) {
+      std::fprintf(stderr, "[engine] rope slice out of bounds pos=%d w=%d max=%d\n",
+                   param.pos, input_w, cache.shape[3]);
+      return -1;
+    }
+    const size_t es = tensor_elem_size(cache.dtype);
+    if (es == 0) {
+      return -1;
+    }
+    const int c1_dim = cache.shape[1];
+    const size_t c2_bytes = static_cast<size_t>(cache.shape[4]) * es;
+    const size_t src_stride = static_cast<size_t>(cache.shape[3]) * c2_bytes;
+    const size_t dst_stride = static_cast<size_t>(input_w) * c2_bytes;
+    if (static_cast<size_t>(in_tensors[i].mem->size) < dst_stride * static_cast<size_t>(c1_dim)) {
+      return -1;
+    }
+    const int copy_w = std::min(input_w, cache.shape[3] - param.pos);
+    const size_t copy_bytes = static_cast<size_t>(copy_w) * c2_bytes;
+    const uint8_t* src = cache.data + static_cast<size_t>(param.pos) * c2_bytes;
+    uint8_t* dst = static_cast<uint8_t*>(in_tensors[i].mem->virt_addr);
+    for (int c1 = 0; c1 < c1_dim; ++c1, src += src_stride, dst += dst_stride) {
+      if (copy_bytes < dst_stride) {
+        std::memset(dst, 0, dst_stride);
+      }
+      std::memcpy(dst, src, copy_bytes);
+    }
+    rknn3_mem_sync(self->ctx_, in_tensors[i].mem, RKNN3_MEMORY_SYNC_TO_DEVICE);
+  }
+  return 0;
+}
+
+int RknnEngine::cb_sampling(void* ud, float16* logits, char* logits_name) {
+  (void)logits_name;
+  auto* self = static_cast<RknnEngine*>(ud);
+  ActiveRun* run = self->active_;
+  if (!run || !run->sampler) {
+    return 0;
+  }
+  if (!run->first_token_seen) {
+    run->first_token_seen = true;
+    run->first_token_us = now_us();
+  }
+  if (run->stop_requested || (run->is_aborted && run->is_aborted())) {
+    run->stop_requested = true;
+    if (!self->eos_ids_.empty()) {
+      return self->eos_ids_[0];
+    }
+  }
+  return run->sampler->sample(logits);
+}
+
+int RknnEngine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
+  auto* self = static_cast<RknnEngine*>(ud);
+  ActiveRun* run = self->active_;
+  if (!run) {
+    return 0;
+  }
+  if (state == RKLLM_RUN_ERROR) {
+    run->run_error = true;
+    return 0;
+  }
+  if (state == RKLLM_RUN_NORMAL && result && result->num_tokens > 0 && run->parser) {
+    std::string piece;
+    if (result->num_tokens == 1) {
+      piece = self->tokenizer_->TokenToPiece(result->token_ids[0]);
+    } else {
+      piece = self->tokenizer_->Decode(result->token_ids, result->num_tokens);
+    }
+    if (!piece.empty()) {
+      run->parser->feed(piece);
+    }
+    if (run->is_aborted && run->is_aborted() && !run->stop_requested) {
+      run->stop_requested = true;
+      rknn3_session_stop(self->sess_);
+    }
+  }
+  return 0;
+}
+
+GenerateStats RknnEngine::generate(const GenerateRequest& req, const EngineCallbacks& cb) {
+  GenerateStats stats;
+
+  // Acquire strict FIFO turn on the single NPU session.
+  std::unique_lock<std::mutex> lk(gate_mu_);
+  uint64_t my_ticket = next_ticket_++;
+  gate_cv_.wait(lk, [&] { return !engine_busy_ && my_ticket == serving_ticket_; });
+  engine_busy_ = true;
+  is_busy_flag_.store(true, std::memory_order_relaxed);
+  lk.unlock();
+
+  auto release_gate = [&]() {
+    std::lock_guard<std::mutex> ulk(gate_mu_);
+    engine_busy_ = false;
+    is_busy_flag_.store(false, std::memory_order_relaxed);
+    ++serving_ticket_;
+    gate_cv_.notify_all();
+  };
+
+  const int req_id = ++req_seq_;
+  const bool has_images = !req.images.empty();
+  if (has_images && !has_vision_) {
+    stats.ret = -1;
+    stats.error = "multimodal image input received but --vision encoder is not loaded";
+    release_gate();
+    return stats;
+  }
+
+  std::string effective_prompt = req.prompt_text;
+  if (uses_chatml_ && !req.enable_thinking && has_think_tags_) {
+    const std::string asst_tail = "<|im_start|>assistant\n";
+    if (effective_prompt.size() >= asst_tail.size() &&
+        effective_prompt.compare(effective_prompt.size() - asst_tail.size(), asst_tail.size(), asst_tail) == 0) {
+      effective_prompt += "<think>\n</think>\n";
+    }
+  }
+
+  std::vector<float16> combined_embeds;
+  std::vector<int32_t> prompt_tokens;
+  const int64_t tok_start_us = now_us();
+  if (has_images) {
+    if (static_cast<int>(vision_embed_dim_) != embedding_dim_) {
+      stats.ret = -1;
+      stats.error = "vision embedding dim does not match llm embedding dim";
+      release_gate();
+      return stats;
+    }
+    std::vector<float16> all_img_embeds;
+    for (const auto& img_url : req.images) {
+      if (encode_image(img_url, all_img_embeds) != 0) {
+        stats.ret = -1;
+        stats.error = "failed to encode image input";
+        release_gate();
+        return stats;
+      }
+    }
+
+    const std::string full_ph = cfg_.vision_start + cfg_.vision_content + cfg_.vision_end;
+    const std::string& delim = (effective_prompt.find(full_ph) != std::string::npos)
+                                   ? full_ph
+                                   : cfg_.vision_start;
+    std::vector<std::string> segments;
+    size_t scan = 0;
+    while (true) {
+      size_t found = delim.empty() ? std::string::npos : effective_prompt.find(delim, scan);
+      if (found == std::string::npos) {
+        segments.push_back(effective_prompt.substr(scan));
+        break;
+      }
+      segments.push_back(effective_prompt.substr(scan, found - scan));
+      scan = found + delim.size();
+    }
+
+    const std::vector<int32_t> vstart_toks = tokenize_piece(cfg_.vision_start, true);
+    const std::vector<int32_t> vend_toks = tokenize_piece(cfg_.vision_end, true);
+    const size_t img_slice_elems = static_cast<size_t>(vision_n_tokens_) * static_cast<size_t>(embedding_dim_);
+    auto append_token_embeds = [&](const std::vector<int32_t>& toks) -> bool {
+      for (int32_t tid : toks) {
+        size_t off = combined_embeds.size();
+        combined_embeds.resize(off + static_cast<size_t>(embedding_dim_));
+        if (lookup_embed_row(tid, combined_embeds.data() + off) != 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    for (size_t s = 0; s < segments.size(); ++s) {
+      std::vector<int32_t> seg_toks = segments[s].empty() ? std::vector<int32_t>{}
+                                                          : tokenize_piece(segments[s], s > 0);
+      if (!segments[s].empty() && seg_toks.empty()) {
+        stats.ret = -1;
+        stats.error = "failed to tokenize prompt segment";
+        release_gate();
+        return stats;
+      }
+      if (!append_token_embeds(seg_toks)) {
+        stats.ret = -1;
+        stats.error = "embedding lookup out of range";
+        release_gate();
+        return stats;
+      }
+      if (s < req.images.size()) {
+        const std::vector<int32_t> prefix_toks =
+            has_image_id_tag_
+                ? tokenize_piece("<image_id>" + std::to_string(s) + "</image_id>" + cfg_.vision_start, true)
+                : vstart_toks;
+        if (!append_token_embeds(prefix_toks)) {
+          stats.ret = -1;
+          stats.error = "vision start token lookup failed";
+          release_gate();
+          return stats;
+        }
+        const float16* img_ptr = all_img_embeds.data() + s * img_slice_elems;
+        combined_embeds.insert(combined_embeds.end(), img_ptr, img_ptr + img_slice_elems);
+        if (!append_token_embeds(vend_toks)) {
+          stats.ret = -1;
+          stats.error = "vision end token lookup failed";
+          release_gate();
+          return stats;
+        }
+      }
+    }
+    stats.tokenize_ms = static_cast<double>(now_us() - tok_start_us) / 1000.0;
+    const int total_toks = static_cast<int>(combined_embeds.size() / static_cast<size_t>(embedding_dim_));
+    if (total_toks <= 0 || total_toks >= max_ctx_) {
+      stats.ret = -1;
+      stats.error = total_toks <= 0 ? "empty multimodal prompt" : "multimodal prompt exceeds max_context_len";
+      release_gate();
+      return stats;
+    }
+    stats.prompt_tokens = total_toks;
+  } else {
+    prompt_tokens = tokenize_text(effective_prompt);
+    stats.tokenize_ms = static_cast<double>(now_us() - tok_start_us) / 1000.0;
+    if (prompt_tokens.empty()) {
+      stats.ret = -1;
+      stats.error = "failed to tokenize prompt";
+      release_gate();
+      return stats;
+    }
+    if (static_cast<int>(prompt_tokens.size()) >= max_ctx_) {
+      stats.ret = -1;
+      stats.error = "prompt exceeds max_context_len";
+      release_gate();
+      return stats;
+    }
+    stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
+  }
+
+  for (auto& rs : recurrent_states_) {
+    std::fill(rs.buf.begin(), rs.buf.end(), 0);
+  }
+
+  const size_t ckpt_align = (cfg_.ckpt_interval > 0) ? static_cast<size_t>(cfg_.ckpt_interval) : 0;
+  const size_t min_rewind = (cfg_.min_rewind_tokens > 0) ? static_cast<size_t>(cfg_.min_rewind_tokens) : 0;
+  KvPlan plan = (has_images || !recurrent_states_.empty())
+                    ? KvPlan{KvMatchKind::Uncached, 0, 0, 0, 0, true, false}
+                    : plan_kv_prefix(
+                          resident_tokens_,
+                          resident_valid_,
+                          ckpt_hi_,
+                          prompt_tokens,
+                          cfg_.kv_enable,
+                          req.cache_prompt,
+                          ckpt_align,
+                          min_rewind);
+
+  const int64_t clr_start_us = now_us();
+  if (plan.need_keep_n) {
+    rknn3_kvcache_clear_policy_param cp{};
+    cp.keep_n_tokens.n_tokens = plan.keep_n_tokens;
+    int tr = rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_KEEP_N_TOKENS, &cp);
+    if (tr != RKNN3_SUCCESS) {
+      std::fprintf(stderr, "[kv] req=%d keep_n_tokens=%u failed ret=%d -> cold start\n",
+                   req_id, plan.keep_n_tokens, tr);
+      plan.kind = KvMatchKind::Cold;
+      plan.reused_tokens = 0;
+      plan.feed_offset = 0;
+      plan.need_clear_all = true;
+      plan.need_keep_n = false;
+    }
+  }
+  if (plan.need_clear_all) {
+    rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
+    resident_valid_ = false;
+    resident_tokens_.clear();
+    ckpt_hi_ = 0;
+  }
+  stats.clear_kv_ms = static_cast<double>(now_us() - clr_start_us) / 1000.0;
+
+  SamplingOptions sopts;
+  sopts.vocab_size = vocab_size_;
+  sopts.think_close_id = think_close_id_;
+  sopts.linefeed_id = vocab_.linefeed_id;
+  sopts.eos_ids = eos_ids_;
+  sopts.start_in_thinking = req.start_in_thinking;
+  sopts.thinking_budget = req.thinking_budget;
+  int room = max_ctx_ - stats.prompt_tokens;
+  int limit = (req.max_new_tokens > 0) ? req.max_new_tokens : cfg_.default_max_new_tokens;
+  sopts.max_new_tokens = (limit > 0 && limit < room) ? limit : room;
+  sopts.temperature = req.temperature;
+  sopts.top_p = req.top_p;
+  sopts.top_k = req.top_k;
+  sopts.repeat_penalty = req.repeat_penalty;
+  sopts.freq_penalty = req.freq_penalty;
+  sopts.pres_penalty = req.pres_penalty;
+  sopts.seed = req.seed;
+
+  TokenSampler sampler(sopts);
+
+  ActiveRun run;
+  run.self = this;
+  run.sampler = &sampler;
+  run.is_aborted = cb.is_aborted;
+  run.start_us = now_us();
+
+  const bool inline_thinking = (req.reasoning_format == "none");
+  SparkStreamParser parser(
+      req.start_in_thinking,
+      req.parse_tools,
+      cb.stream,
+      inline_thinking,
+      req.stops,
+      [&]() {
+        run.stop_requested = true;
+        rknn3_session_stop(sess_);
+      });
+
+  run.parser = &parser;
+  active_ = &run;
+
+  std::vector<int32_t> feed_tokens(
+      prompt_tokens.begin() + static_cast<std::ptrdiff_t>(plan.feed_offset),
+      prompt_tokens.end());
+
+  const int actual_feed_tokens =
+      has_images ? stats.prompt_tokens : static_cast<int>(feed_tokens.size());
+  auto make_input = [&](int offset, int count) -> rknn3_llm_input {
+    rknn3_llm_input in{};
+    in.role = "user";
+    if (has_images) {
+      in.input_type = RKNN3_LLM_INPUT_EMBED;
+      in.llm_input.name = "input_embeds";
+      in.llm_input.embed = combined_embeds.data() + static_cast<size_t>(offset) * static_cast<size_t>(embedding_dim_);
+      in.llm_input.n_tokens = static_cast<uint64_t>(count);
+      in.llm_input.enable_thinking = req.enable_thinking;
+    } else {
+      in.input_type = RKNN3_LLM_INPUT_TOKEN;
+      in.llm_input.name = "input_embeds";
+      in.llm_input.tokens = feed_tokens.data() + offset;
+      in.llm_input.n_tokens = static_cast<uint64_t>(count);
+      in.llm_input.enable_thinking = req.enable_thinking;
+    }
+    return in;
+  };
+
+  rknn3_llm_input input = make_input(0, actual_feed_tokens);
+  rknn3_llm_infer_param infer{};
+  infer.keep_history = plan.keep_history;
+  infer.max_new_tokens = sopts.max_new_tokens;
+  int ret = rknn3_session_run(sess_, &input, 1, &infer);
+  int64_t end_us = now_us();
+  parser.flush();
+  active_ = nullptr;
+
+  RKLLMRunState rstate{};
+  const bool stopped_cleanly = (ret == RKNN3_SUCCESS || parser.stop_hit()) && !run.run_error;
+  if (stopped_cleanly) {
+    rknn3_session_query_state(sess_, &rstate);
+    stats.ret = 0;
+    stats.kv_kind = plan.kind;
+    stats.reused_tokens = static_cast<int>(plan.reused_tokens);
+    stats.prefill_tokens = actual_feed_tokens;
+    stats.completion_tokens = sampler.total_generated();
+    stats.thinking_tokens = sampler.thinking_tokens();
+    stats.forced_answer_close = sampler.forced_answer_close();
+    stats.veto_hits = sampler.veto_hits();
+    stats.guard_triggered = sampler.guard_triggered();
+    if (run.first_token_seen) {
+      stats.prefill_ms = static_cast<double>(run.first_token_us - run.start_us) / 1000.0;
+      stats.decode_ms = static_cast<double>(end_us - run.first_token_us) / 1000.0;
+    } else {
+      stats.prefill_ms = static_cast<double>(end_us - run.start_us) / 1000.0;
+    }
+
+    if (parser.stop_hit()) {
+      stats.finish_reason = "stop";
+    } else if (parser.tool_call_count() > 0) {
+      stats.finish_reason = "tool_calls";
+    } else if (sopts.max_new_tokens > 0 && sampler.total_generated() >= sopts.max_new_tokens) {
+      stats.finish_reason = "length";
+    } else {
+      stats.finish_reason = "stop";
+    }
+
+    if (!has_images && recurrent_states_.empty() && req.cache_prompt && cfg_.kv_enable && !run.stop_requested) {
+      resident_tokens_ = prompt_tokens;
+      const auto& gen_toks = sampler.generated_tokens();
+      resident_tokens_.insert(resident_tokens_.end(), gen_toks.begin(), gen_toks.end());
+      resident_valid_ = true;
+      if (prompt_tokens.size() > ckpt_hi_) {
+        ckpt_hi_ = prompt_tokens.size();
+      }
+    } else {
+      rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
+      resident_valid_ = false;
+      resident_tokens_.clear();
+      ckpt_hi_ = 0;
+    }
+  } else {
+    stats.ret = (ret != RKNN3_SUCCESS) ? ret : -1;
+    stats.error = "rknn3_session_run failed ret=" + std::to_string(stats.ret);
+    rknn3_session_clear_kvcache(sess_, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
+    resident_valid_ = false;
+    resident_tokens_.clear();
+    ckpt_hi_ = 0;
+  }
+
+  std::fprintf(stderr,
+               "[req %d] kind=%s prompt=%d reused=%d feed=%d gen=%d think=%d forceclose=%d "
+               "finish=%s tok=%.1fms clr=%.1fms pf=%.1fms dc=%.1fms ret=%d (rstate pf=%llu dc=%llu total=%llu)\n",
+               req_id, kv_match_kind_str(plan.kind), stats.prompt_tokens, stats.reused_tokens,
+               stats.prefill_tokens, stats.completion_tokens, stats.thinking_tokens,
+               stats.forced_answer_close ? 1 : 0, stats.finish_reason.c_str(),
+               stats.tokenize_ms, stats.clear_kv_ms, stats.prefill_ms, stats.decode_ms, stats.ret,
+               static_cast<unsigned long long>(rstate.n_prefill_tokens),
+               static_cast<unsigned long long>(rstate.n_decode_tokens),
+               static_cast<unsigned long long>(rstate.n_total_tokens));
+
+  release_gate();
+  return stats;
+}
+
+}  // namespace neomind_rkllm

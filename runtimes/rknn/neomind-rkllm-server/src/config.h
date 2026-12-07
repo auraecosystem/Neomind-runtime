@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace neomind_rkllm {
+
+inline constexpr const char* kServerVersion = "0.3.0";
+
+struct ServerConfig {
+  std::string model_path;
+  std::string weight_path;
+  std::string tokenizer_path;
+  std::string embed_path;
+  std::string rope_safetensors_path;
+  std::string vision_path;
+  std::string vision_weight_path;
+  std::string audio_path;
+
+  std::string device_id = "0001:11:00.0";
+  uint32_t core_mask = 0xff;
+  bool core_mask_explicit = false;
+  uint32_t vision_core_mask = 0;  // 0 = auto (0x1 on native, else core_mask)
+  std::string vision_start = "<image>";
+  std::string vision_end = "</image>";
+  std::string vision_content = "<unk>";
+  std::string chat_format = "auto";  // auto | spark | chatml
+
+  std::string host = "0.0.0.0";
+  int port = 8086;
+  std::string model_alias = "Spark-X2.6-1.7B";
+  std::string logits_name;  // empty = auto-detect from model output tensors
+
+  int max_context_len = 65536;
+  int max_new_tokens = 65536;
+  int default_max_new_tokens = 4096;
+
+  bool default_thinking = true;
+  int default_thinking_budget = 0;  // 0 = unlimited
+  std::string default_effort = "high";
+  std::string default_reasoning_format = "deepseek";  // deepseek | auto | none
+  std::string api_key;
+
+  float default_temp = 0.6f;
+  float default_top_p = 0.85f;
+  int default_top_k = 20;
+  float default_repeat_penalty = 1.0f;
+  float default_freq_penalty = 0.0f;
+  float default_pres_penalty = 0.0f;
+
+  bool kv_enable = true;
+  int ckpt_start = 0;
+  int ckpt_interval = 2048;
+  int ckpt_count = 0;  // 0 = auto max
+  int min_rewind_tokens = 0;
+  bool ckpt_tail_overwrite = false;
+  int request_timeout_sec = 1800;
+  bool verbose = false;
+};
+
+}  // namespace neomind_rkllm

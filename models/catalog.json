@@ -1,5 +1,5 @@
 {
-    "catalog_version": 14,
+    "catalog_version": 16,
     "schema": "neomind-model-catalog/v1",
     "models": [
         {
@@ -250,6 +250,128 @@
             },
             "notes": "视觉伴侣（VLM）· 思考优先 · 需运行时 ≥ b11960 · Q8 投影仅 203MB",
             "recommended": false
+        },
+        {
+            "id": "sparkx2.6-1.7b-rk1828",
+            "name": "Spark-X2.6-1.7B (RK1828 NPU)",
+            "file_name": "Spark-X2.6-1.7B-65536.rknn",
+            "sha256": "5e87541d98214ba657510ee92368869b5eeb2bc6835dc38363ee03e3b55aa803",
+            "quant": "w4a16",
+            "format": "rknn3",
+            "target_hardware": ["rk1828", "rk3572"],
+            "min_runtime": "v0.2.0",
+            "hf_repo": "CamThink/Spark-X2.6-1.7B-RKNN3",
+            "hf_file": "",
+            "size_bytes": 1738709797,
+            "default_ctx": 65536,
+            "max_ctx": 65536,
+            "default_thinking": true,
+            "min_ram_mb": 2048,
+            "temperature": 0.6,
+            "top_p": 0.85,
+            "top_k": 20,
+            "notes": "Rockchip RK1828 NPU (RKNPU3) 专用包 · Apache-2.0 模型 · 64K 上下文 · 71 tok/s 解码 · 需设备预装或通过 import-local / HuggingFace 导入",
+            "recommended": true,
+            "files": [
+                {
+                    "file_name": "Spark-X2.6-1.7B-65536.rknn",
+                    "role": "model",
+                    "sha256": "5e87541d98214ba657510ee92368869b5eeb2bc6835dc38363ee03e3b55aa803",
+                    "size_bytes": 20107560
+                },
+                {
+                    "file_name": "Spark-X2.6-1.7B-65536.weight",
+                    "role": "weight",
+                    "sha256": "5a15f0dea1270a0b6ae3b658cdacdacbfbe0cb53ec62cef3c3dbc282ffbff53e",
+                    "size_bytes": 1092473856
+                },
+                {
+                    "file_name": "Spark-X2.6-1.7B.tokenizer.gguf",
+                    "role": "tokenizer",
+                    "sha256": "091885955bbe4299b72a381a5ebdf56e66ff21db7f740918c246d5aa6113b2f1",
+                    "size_bytes": 5370565
+                },
+                {
+                    "file_name": "Spark-X2.6-1.7B.embed.bin",
+                    "role": "embed",
+                    "sha256": "9d08c2b5f75e84c3ec51fac2d1c9a4e4d53097f092f4563b2e9f467e0bd42cb3",
+                    "size_bytes": 536870912
+                },
+                {
+                    "file_name": "Spark-X2.6-1.7B-65536.safetensors",
+                    "role": "rope",
+                    "sha256": "5cef7ac8df9a51bce0beb30a65a931872b1fcd28f206b4bf341670b53db91511",
+                    "size_bytes": 83886904
+                }
+            ]
+        },
+        {
+            "id": "minicpm-v-4.7-1b-rk3572",
+            "name": "MiniCPM-V-4.7-1B (RK3572 NPU)",
+            "file_name": "llm-matrix8-w4.rknn",
+            "sha256": "4b925c0eb3fc2fb2d8e091c2df4d4c58feecd99ed9efa57270331f0c57614a74",
+            "quant": "w4a16",
+            "format": "rknn3",
+            "role": "vlm",
+            "device_id": "native",
+            "target_hardware": ["rk3572", "rk1828"],
+            "min_runtime": "v0.3.0",
+            "hf_repo": "CamThink/MiniCPM-V-4.7-1B-RKNN3",
+            "hf_file": "",
+            "size_bytes": 1652199544,
+            "default_ctx": 512,
+            "max_ctx": 512,
+            "default_thinking": false,
+            "min_ram_mb": 1280,
+            "temperature": 0.1,
+            "top_p": 0.95,
+            "top_k": 40,
+            "notes": "Rockchip RK3572 原生 NPU 视觉伴侣（MiniCPM-V-4.7-1B · W4A16 视觉编码 + W4 语言段 · rknn3-toolkit 1.1.0），独立运行于 /dev/rknpu3，不占用 RK1828 协处理器显存（支持与 :9375/:8087 三进程并发常驻）",
+            "recommended": false,
+            "files": [
+                {
+                    "file_name": "llm-matrix8-w4.rknn",
+                    "role": "model",
+                    "sha256": "4b925c0eb3fc2fb2d8e091c2df4d4c58feecd99ed9efa57270331f0c57614a74",
+                    "size_bytes": 4797256
+                },
+                {
+                    "file_name": "llm-matrix8-w4.weight",
+                    "role": "weight",
+                    "sha256": "654a510e2aacce472db2f7a0914e0801077909b4c76770cae2e8dc297f137aef",
+                    "size_bytes": 780927488
+                },
+                {
+                    "file_name": "mcv47-text.tokenizer.gguf",
+                    "role": "tokenizer",
+                    "sha256": "ad03917aa3e1b1c9236b4d83c8e77200f5ebebb2cf620d5827b06ec39d0271d9",
+                    "size_bytes": 11928000
+                },
+                {
+                    "file_name": "mcv47-text.embed.bin",
+                    "role": "embed",
+                    "sha256": "511c5794dbf3d927fb17c5efc0052fababafdd35185be2961f6a855c1852b335",
+                    "size_bytes": 508096512
+                },
+                {
+                    "file_name": "llm-matrix8-w4.safetensors",
+                    "role": "rope",
+                    "sha256": "9d3e9a246023d82773159dfef88b59131461a6ff7216d55bdb4c516513cdd2f1",
+                    "size_bytes": 131488
+                },
+                {
+                    "file_name": "vision-native-w4.rknn",
+                    "role": "vision",
+                    "sha256": "631c46659fe6fe200242b2bba5df41e07e4dd60da50d6e3b180bd0750b97993c",
+                    "size_bytes": 5664208
+                },
+                {
+                    "file_name": "vision-native-w4.weight",
+                    "role": "vision_weight",
+                    "sha256": "a31a5225e41ff6d0071f8647a9ac9a253758932e95bd07d5c03141a3c25af34e",
+                    "size_bytes": 340654592
+                }
+            ]
         }
     ]
 }

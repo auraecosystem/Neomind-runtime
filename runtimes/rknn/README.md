@@ -1,52 +1,62 @@
-# RKNN runtime (Rockchip RKNPU3 / RK182x) — shelved
+# RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.3.0`)
 
-Status 2026-10: investigated, then shelved pending a product decision on the
-board's distribution form factor. No asset ships here. This note records what
-the investigation established so a revival doesn't re-derive it — including
-that the ORIGINAL placeholder plan ("a future llama.cpp build targeting
-Rockchip NPUs") was wrong.
+Clean-room **Apache-2.0** OpenAI-compatible HTTP inference server for Rockchip
+RKNPU3 (`RK1828` coprocessor + `RK3572` host on-chip `/dev/rknpu3`), hosted cleanly without
+redistributing any Rockchip proprietary binaries.
 
-## Why there is no "RK llama.cpp" to fetch or build
+## Gate #1 Resolution: Clean-Room + Dynamic Linking Only
 
-- Upstream llama.cpp has no RKNN backend — ggml/src ships cuda, metal,
-  vulkan, hip, sycl, cann (Ascend), hexagon (Snapdragon), musa, … no Rockchip.
-- airockchip maintains no llama.cpp fork; their LLM path is the RKLLM stack.
-- Community `invisiofficial/rk-llama.cpp` (MIT) wraps RKLLM as a ggml backend
-  on its `rknpu2` branch only (gen-2 chips, no prebuilt releases) and still
-  needs .rkllm models underneath. Reference material, not a product base.
+- **Previous blocker (2026-10)**: Redistributing Rockchip's proprietary `librknn3_api.so` /
+  `librknn3_api_rkcp.so` or wrapping AGPL/GPL-3.0 code was disallowed without written
+  permission from Rockchip.
+- **Solution (`neomind-rkllm-server` v0.3.0)**:
+  1. Written from scratch under **Apache-2.0** in `runtimes/rknn/neomind-rkllm-server/`
+     (uses only Apache-2.0 headers/tokenizer from `airockchip/rknn3-model-zoo`, MIT `nlohmann/json`, and MIT/PD `stb_image`).
+  2. Release tarballs (`neomind-rkllm-server-<ver>-linux-aarch64-rknn3.tar.gz`) contain
+     **ONLY** `bin/neomind-rkllm-server`, `THIRD_PARTY_NOTICES.md`, and `LICENSE` — **ZERO** `.so` files.
+  3. At runtime, the binary dynamically links the board's pre-installed `/usr/lib/librknn3_api.so`
+     and `/userdata/v120/api/librknn3_api.so` (`INSTALL_RPATH "$ORIGIN/lib:/userdata/v120/api"`).
 
-## The viable path, already validated on the eval board
+## Multimodal & Vision Companion (`v0.3.0`)
 
-Board: RK3572 (Buildroot, BusyBox, kernel 6.12). Eval notes live in the
-sibling repo `CamThink Project/laya-eval/` (AGENT_CAPABILITY_PLAN.md,
-MODEL_SELECTION_AND_TRAINING_PLAN.md).
+- **VLM Companion on RK3572 On-Chip NPU**: Supports `--device-id native` + `--vision <vision.rknn>` +
+  `ChatML` prompt formatting for **MiniCPM-V-4.7-1B** (`role: "vlm"`, `:29385`), running alongside
+  the text LLM on `RK1828` (`Spark-X2.6-1.7B`, `:29375`) without competing for coprocessor DDR.
+- **`/props` capability reporting**: Advertises `modalities.vision = true` when `--vision` is loaded so
+  NeoMind automatically enables `supports_multimodal` (`vision` tool & chat image delegation).
+- **Audio hook**: Reserved `--audio <audio.rknn>` flag and manifest `"audio"` file role ready for
+  upcoming RKNN3 Omni/ASR companion packages.
 
-- Engine: **rkllm3-server** — OpenAI-compatible, runs on-board
-  (MiniCPM-V-4.6 24.8 tok/s). Tool-call format shim exists, dev-grade:
-  `NeoMind-Extensions/extensions/video-vlm/tools/rkllm_shim.py`.
-- Conversion: airockchip `rknn3-toolkit` 1.1.0 + `rknn3-model-zoo`
-  (Apache-2.0; zoo covers LFM2_5, MiniCPM_V_4, Qwen2_5_VL, Nanbeige4_2 …
-  — aligned with our catalog picks).
-- Known toolchain bug: Qwen3.5-VL 0.8B w4a16 export is numerically corrupt
-  (immediate EOS; evidence reported to Rockchip). Never promote a converted
-  model without an output-diff gate against the base model.
-- Models are chip-specific multi-file packages (llm.rkllm + vision.rknn +
-  embed.bin + tokenizer): catalog.json needs format/target_hardware fields
-  and NeoMind's `manifest.rs` schema must move in lockstep.
+## Verified RK3572 + RK1828 Benchmarks (`Spark-X2.6-1.7B-65536`, 64K ctx)
 
-## Gates to close before any build work here
+- **Decode speed (`top_k=20`)**: `65.22 – 65.94 tok/s` (+13–14% over unoptimized LUT/heap)
+- **Decode speed (`top_k=0`)**: `62.80 – 63.20 tok/s` (+55%)
+- **4-turn KV prefix cache rewind (`4096 → 8192 → 10240`)**: `ret=0`, `--ckpt-interval 2048`
+- **NPU DDR usage**: `3835 / 5120 MB` (`rknn-smi info -t memory`)
+- **HTTP/OpenAI compatibility (`llama-server` contract)**:
+  - `GET /health` & `GET /healthz`
+  - `GET /props` (`version`, `build_info`, `default_generation_settings.n_ctx` + `params`, `total_slots: 1`, `modalities.{vision,audio}`, `chat_template_caps.{supports_tools,supports_tool_calls,supports_parallel_tool_calls,supports_system_role,supports_thinking}`)
+  - `GET /v1/models` & `GET /models` (`meta.{vocab_type,n_vocab,n_ctx_train,n_embd,modalities}`)
+  - `GET /slots`, `POST /tokenize`, `POST /detokenize`, `OPTIONS` CORS preflight, and `--api-key` Bearer enforcement
+  - `POST /v1/chat/completions` & `POST /chat/completions` (SSE + non-stream, `image_url`, `input_image`, Anthropic `image.source.base64`, `llama-server` `image_data` + `[img-N]`, `input_audio` validation, `stop` sequences, `reasoning_format` `deepseek|auto|none`, `response_format` `json_object`/`json_schema`, `<think>` / `<|tool_call|>` parsing)
+  - Common `llama-server` CLI aliases: `-c`/`--ctx-size`, `--alias`, `--mmproj`, `-n`/`--n-predict`, `--repeat-penalty`, `--reasoning-format`, `--api-key`, `-np`/`--parallel`, `--jinja`, `--no-webui`
+  - Archive SHA-256 (`neomind-rkllm-server-v0.3.0-linux-aarch64-rknn3.tar.gz`): `7c336b82e9c4178efc0baf651cdfd1a017e634b3574198545aa0fd051f3b2e3f`
+  - `-v` / `--version` -> `neomind-rkllm-server version: 0.3.0 (rknn3)`
 
-1. **Redistribution**: the RKNN SDK License (rknn3-toolkit, rkllm runtime)
-   grants redistributing only YOUR modifications/derivatives, for dev and
-   test. Hosting Rockchip runtime binaries in our public Releases needs
-   written permission from Rockchip. The zoo's Apache-2.0 covers scripts,
-   not runtime binaries.
-2. **Form factor**: Buildroot vendor images (-dirty kernels, tight
-   rkllm ↔ NPU-driver version coupling) mean a self-hosted tarball must be
-   built against one pinned image's sysroot. Only sane for an appliance we
-   ship end-to-end; "any RK board, one binary" (the Jetson property) is not
-   achievable on this stack.
+## Device Integration in NeoMind `v1.4.6+`
 
-Cost anchor from the 2026-10 scoping: near-zero-code restart via
-custom-backend config + catalog entries; full auto-detect / auto-download /
-shim productization was scoped at ~3–4 engineer-weeks in NeoMind core.
+- **Hardware auto-detection**: `RuntimeVariant::Rknn3` triggers on Linux `aarch64` when
+  `/dev/rknpu3` or PCIe device `0x1d87:0x182a` (RK1828) is present.
+- **Multi-file model packages (`format: "rknn3"`)**: Supports importing or catalog-describing
+  `model.rknn` + `model.weight` + `tokenizer.gguf` + `embed.bin` + optional `rope.safetensors` +
+  optional `vision.rknn`/`vision.weight`/`audio.rknn` + `device_id`
+  via `POST /api/builtin-llm/import-local` (accepts a directory path, defaults to symlinking
+  on embedded appliances to save rootfs space, and routes `role: "vlm"` to `:29385`).
+- **Driver coupling caveat (Gate #2)**: Pre-installed kernel `/dev/rknpu3` and OS
+  `/usr/lib/librknn3_api.so` must remain ABI-compatible with the device's BSP image
+  (e.g. RK3572 Buildroot 2026.02 / Linux 6.12).
+
+## Model Catalog & HuggingFace Multi-File Hosting (`v1.4.6+`)
+
+- **Automatic RKNN3 switching**: When NeoMind detects `/dev/rknpu3` or PCIe RK1828 (and `NEOMIND_LLAMA_VARIANT` is not forced to `cpu`), `/api/builtin-llm/models` automatically switches `active_format` to `"rknn3"`, filters the catalog to `rknn3` packages (keeping any already-installed models visible), and selects the eligible recommended `rknn3` entry as `default_model_id`.
+- **Resumable multi-file online download**: Setting top-level `"hf_repo": "camthink-ai/<repo>"` on an `rknn3` catalog entry in `models/catalog.json` automatically resolves every `files[]` item via `hf_file_url` (`{hf_base_url}/{repo}/resolve/main/{file}` — honoring China HF mirrors such as `NEOMIND_HF_BASE_URL`), downloads all constituent files with per-file `.part` resume and SHA-256 verification, and writes a complete `manifest.json`. Per-file `"url"`, `"hf_repo"`, and `"hf_file"` overrides are also supported.
