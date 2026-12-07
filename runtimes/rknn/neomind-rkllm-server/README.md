@@ -1,6 +1,6 @@
 # neomind-rkllm-server
 
-Clean-room, Apache-2.0 licensed lightweight OpenAI-compatible HTTP inference server for **Rockchip RKNN3 / RK1828** NPU accelerators, tailored for **NeoMind** and **Spark-X2.6** models (`64K` context).
+Clean-room, source-available (**CamThink NeoMind RKNN3 Runtime License**) lightweight OpenAI-compatible HTTP inference server for **Rockchip RKNN3 / RK1828** NPU accelerators, tailored for **NeoMind** and **Spark-X2.6** models (`64K` context).
 
 ## Features
 
@@ -38,3 +38,10 @@ LD_LIBRARY_PATH=/userdata/v120/api ./neomind-rkllm-server \
   --host 0.0.0.0 --port 8086 --model-alias Spark-X2.6-1.7B \
   --ckpt-start 0 --ckpt-interval 2048
 ```
+
+## License
+
+`neomind-rkllm-server` is licensed under the **CamThink NeoMind RKNN3 Runtime License** (see [`LICENSE`](LICENSE)).
+
+- **Permitted**: Commercial and non-commercial use on official **CamThink hardware**; non-commercial learning, academic research, and evaluation on other hardware.
+- **Restricted**: Any **commercial use**, OEM/ODM bundling, redistribution, or production deployment on **non-CamThink hardware** is prohibited without prior written authorization from **CamThink** (`https://www.camthink.ai`).

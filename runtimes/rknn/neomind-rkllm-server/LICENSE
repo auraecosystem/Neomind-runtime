@@ -1,190 +1,107 @@
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
+CamThink NeoMind RKNN3 Runtime License (Version 1.0)
+==========================================================
 
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+Copyright (c) 2026 CamThink (https://www.camthink.ai). All rights reserved.
 
-   1. Definitions.
+This Software is NOT open-source software for unrestricted commercial hardware
+redistribution. By downloading, copying, compiling, modifying, distributing, or
+using any portion of this Software (whether in source or object/binary form),
+You agree to be bound by the terms and conditions of this License.
 
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
+1. Definitions
 
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
+   "CamThink" means CamThink and its affiliates operating at
+   https://www.camthink.ai.
 
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
+   "Software" means the `neomind-rkllm-server` source code, build scripts,
+   compiled binaries, derivative works thereof, and accompanying documentation
+   distributed under this License.
 
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
+   "CamThink Hardware" means genuine hardware products designed, manufactured,
+   distributed, or explicitly certified in writing by CamThink as authorized
+   CamThink hardware.
 
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
+   "Non-CamThink Hardware" means any hardware device, module, board, SoC, NPU
+   accelerator card, server, or appliance that is not CamThink Hardware.
 
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
+   "Commercial Use" means any use of the Software directly or indirectly for
+   commercial advantage, business operations, or monetary compensation, including
+   but not limited to:
+   (a) production deployment in commercial products, customer environments, or
+       enterprise workflows;
+   (b) embedding, pre-installing, bundling, or redistributing the Software in or
+       with any hardware device, firmware, BSP, SDK, or container image;
+   (c) OEM/ODM sales or third-party system integration/delivery; or
+   (d) providing hosted, cloud, edge-appliance, or SaaS inference services.
 
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
+   "Non-Commercial Use" means strictly personal learning, academic research, or
+   internal non-production technical evaluation and benchmarking that generates
+   no direct or indirect commercial revenue or product delivery.
 
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
+2. Permitted License Grant
 
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to the Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
+   (a) CamThink Hardware: CamThink grants You a non-exclusive, worldwide,
+       royalty-free license to use, reproduce, modify, compile, deploy, and
+       distribute the Software (both Commercial Use and Non-Commercial Use)
+       strictly on or for CamThink Hardware, subject to Section 5.
 
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
+   (b) Non-CamThink Hardware (Non-Commercial Only): CamThink grants You a
+       non-exclusive, non-transferable, non-sublicensable license to use and
+       compile the Software solely for Non-Commercial Use on Non-CamThink
+       Hardware, subject to Sections 3 and 5.
 
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
+3. Commercial Hardware Restriction
 
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
+   YOU ARE EXPRESSLY PROHIBITED FROM ANY COMMERCIAL USE, COMMERCIAL
+   REDISTRIBUTION, OEM/ODM BUNDLING, FIRMWARE PRE-INSTALLATION, OR PRODUCTION
+   DEPLOYMENT OF THIS SOFTWARE (OR ANY MODIFICATION OR DERIVATIVE WORK THEREOF)
+   ON NON-CAMTHINK HARDWARE WITHOUT FIRST OBTAINING A SEPARATE WRITTEN
+   COMMERCIAL LICENSE AGREEMENT EXECUTED BY CAMTHINK.
 
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
+4. Commercial Authorization
 
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
+   If You wish to deploy, bundle, integrate, redistribute, or otherwise engage
+   in any Commercial Use of this Software on Non-CamThink Hardware, You must
+   contact CamThink in advance to obtain formal written commercial authorization:
+   - Website: https://www.camthink.ai
 
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
+5. Preservation of Notices & Third-Party Components
 
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
+   (a) All copies or derivative works of the Software in source or binary form
+       must retain all copyright notices, this `LICENSE` file, and the
+       accompanying `THIRD_PARTY_NOTICES.md` file intact.
 
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
+   (b) Third-party header-only or build-time libraries referenced or linked by
+       the Software (including Apache-2.0 headers/tokenizer from
+       `airockchip/rknn3-model-zoo`, MIT `nlohmann/json`, and MIT/Public Domain
+       `stb_image`, as detailed in `THIRD_PARTY_NOTICES.md`) remain governed
+       exclusively by their respective permissive licenses. Nothing in this
+       License limits Your rights under those third-party licenses with respect
+       to those standalone third-party components.
 
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
+   (c) Vendor proprietary libraries on target devices (such as
+       `librknn3_api.so` and `librknn3_api_rkcp.so`) are NOT distributed with
+       this Software and remain subject to their respective vendor terms.
 
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
+6. Termination, Disclaimer of Warranty & Limitation of Liability
 
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
+   (a) Any breach of Section 3 immediately and automatically terminates all
+       rights granted to You under this License.
 
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
+   (b) THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
 
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including, but not limited to, damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
+   (c) IN NO EVENT SHALL CAMTHINK BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+   OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR ITS USE OR OTHER DEALINGS.
 
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   Copyright 2025 CamThink Team
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
+--------------------------------------------------------------------------------
+中文授权摘要（以英文正文为准）：
+1. 本软件（`neomind-rkllm-server` 源码与二进制）归 CamThink 版权所有。
+2. 允许在 **CamThink 官方硬件** 上免费用于商业与非商业部署；允许在非 CamThink
+   硬件上用于个人学习、学术研究及内部测试评估（非商业用途）。
+3. **禁止未经 CamThink 书面授权，将本软件及其衍生版本用于任何非 CamThink 硬件上的
+   商业用途**（包括但不限于商业产品预装、OEM/ODM 出货、项目交付、商业部署及商业
+   推理服务）。如需在非 CamThink 硬件上商用，请联系 CamThink（https://www.camthink.ai）
+   获取正式书面商业授权。

@@ -1,6 +1,6 @@
 # RKNN3 Runtime (`neomind-rkllm-server`, Rockchip RK3572 / RK1828) — Active (`v0.5.0`)
 
-Clean-room **Apache-2.0** OpenAI-compatible HTTP inference server for Rockchip
+Clean-room OpenAI-compatible HTTP inference server (**CamThink NeoMind RKNN3 Runtime License**) for Rockchip
 RKNPU3 (`RK1828` coprocessor + `RK3572` host on-chip `/dev/rknpu3`), hosted cleanly without
 redistributing any Rockchip proprietary binaries.
 
@@ -10,8 +10,9 @@ redistributing any Rockchip proprietary binaries.
   `librknn3_api_rkcp.so` or wrapping AGPL/GPL-3.0 code was disallowed without written
   permission from Rockchip.
 - **Solution (`neomind-rkllm-server` v0.5.0)**:
-  1. Written from scratch under **Apache-2.0** in `runtimes/rknn/neomind-rkllm-server/`
+  1. Written from scratch by CamThink under the **CamThink NeoMind RKNN3 Runtime License** in `runtimes/rknn/neomind-rkllm-server/`
      (uses only Apache-2.0 headers/tokenizer from `airockchip/rknn3-model-zoo`, MIT `nlohmann/json`, and MIT/PD `stb_image`).
+  2. **Commercial Hardware Restriction**: Free for commercial & non-commercial use on official CamThink hardware and for non-commercial evaluation; **commercial use on non-CamThink hardware requires prior written authorization from CamThink (`https://www.camthink.ai`)**.
   2. Release tarballs (`neomind-rkllm-server-<ver>-linux-aarch64-rknn3.tar.gz`) contain
      **ONLY** `bin/neomind-rkllm-server`, `THIRD_PARTY_NOTICES.md`, and `LICENSE` — **ZERO** `.so` files.
   3. At runtime, the binary dynamically links the board's pre-installed `/usr/lib/librknn3_api.so`
@@ -40,7 +41,7 @@ redistributing any Rockchip proprietary binaries.
   - `GET /slots`, `POST /tokenize`, `POST /detokenize`, `OPTIONS` CORS preflight, and `--api-key` Bearer enforcement
   - `POST /v1/chat/completions` & `POST /chat/completions` (SSE + non-stream, `image_url`, `input_image`, Anthropic `image.source.base64`, `llama-server` `image_data` + `[img-N]`, `input_audio` validation, `stop` sequences, `reasoning_format` `deepseek|auto|none`, `response_format` `json_object`/`json_schema`, `<think>` / `<|tool_call|>` parsing)
   - Common `llama-server` CLI aliases: `-c`/`--ctx-size`, `--alias`, `--mmproj`, `-n`/`--n-predict`, `--repeat-penalty`, `--reasoning-format`, `--api-key`, `-np`/`--parallel`, `--jinja`, `--no-webui`
-  - Archive SHA-256 (`neomind-rkllm-server-v0.5.0-linux-aarch64-rknn3.tar.gz`): `fb382270bf000a9ef90296a080fe93b80ec8977b22b3263406051e7ced410407`
+  - Archive SHA-256 (`neomind-rkllm-server-v0.5.0-linux-aarch64-rknn3.tar.gz`): `895b5c45646d42c008425fd26652741665fd209cb3f76a727df62a4ffa9e1d74`
   - `-v` / `--version` -> `neomind-rkllm-server version: 0.5.0 (rknn3)`
 
 ## Device Integration in NeoMind `v1.4.6+`

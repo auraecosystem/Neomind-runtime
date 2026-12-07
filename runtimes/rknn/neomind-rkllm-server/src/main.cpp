@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CamThink. All rights reserved.
+// Licensed under the CamThink NeoMind RKNN3 Runtime License (see LICENSE).
+// Commercial use on non-CamThink hardware requires written authorization from CamThink.
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>

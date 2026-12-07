@@ -1,7 +1,9 @@
 # Third-Party Notices for neomind-rkllm-server
 
-`neomind-rkllm-server` is licensed under the **Apache License, Version 2.0**
-(see `LICENSE`).
+`neomind-rkllm-server` is copyright (c) 2026 CamThink (`https://www.camthink.ai`)
+and is licensed under the **CamThink NeoMind RKNN3 Runtime License** (see `LICENSE`).
+Commercial use on non-CamThink hardware requires prior written authorization
+from CamThink.
 
 ## Build-Time / Header-Only Dependencies
 
@@ -19,10 +21,10 @@
 
 ## Dynamic Linking Notice (Target Device OS Libraries)
 
-This distribution archive contains ONLY the clean-room Apache-2.0
-`neomind-rkllm-server` binary and notices. It does **NOT** bundle or
-redistribute Rockchip proprietary runtime libraries (`librknn3_api.so`,
-`librknn3_api_rkcp.so`, or kernel drivers).
+This distribution archive contains ONLY the CamThink `neomind-rkllm-server`
+clean-room binary (`bin/neomind-rkllm-server`), `LICENSE`, and notices. It does
+**NOT** bundle or redistribute Rockchip proprietary runtime libraries
+(`librknn3_api.so`, `librknn3_api_rkcp.so`, or kernel drivers).
 
 At runtime on a Rockchip RKNPU3 device (e.g., RK3572 + RK1828),
 `neomind-rkllm-server` dynamically links against the device's pre-installed

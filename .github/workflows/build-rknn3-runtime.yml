@@ -1,6 +1,6 @@
 name: build-rknn3-runtime
 
-# Build the clean-room Apache-2.0 neomind-rkllm-server for Rockchip RKNPU3
+# Build the clean-room neomind-rkllm-server (CamThink NeoMind RKNN3 Runtime License) for Rockchip RKNPU3
 # (RK3572 + RK1828) and publish under `rknn3-<version>` on Releases.
 #
 # Licensing discipline:
@@ -66,6 +66,6 @@ jobs:
             "${{ env.ASSET }}" \
             --repo "${{ github.repository }}" \
             --title "neomind-rkllm-server ${{ inputs.version }} (RKNN3)" \
-            --notes "Clean-room Apache-2.0 RKNPU3 server (zero Rockchip .so bundled).
+            --notes "Clean-room RKNPU3 server under CamThink NeoMind RKNN3 Runtime License (zero Rockchip .so bundled; commercial use on non-CamThink hardware requires written authorization).
               SHA-256: ${{ env.SHA }}
               Update RKNN3_RUNTIME_SHA256 in NeoMind and runtimes.json."
