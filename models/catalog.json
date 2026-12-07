@@ -270,7 +270,7 @@
             "temperature": 0.6,
             "top_p": 0.85,
             "top_k": 20,
-            "notes": "Rockchip RK1828 NPU (RKNPU3) 专用包 · Apache-2.0 模型 · 64K 上下文 · 71 tok/s 解码 · 需设备预装或通过 import-local / HuggingFace 导入",
+            "notes": "RK1828 NPU 专用 · 64K 上下文 · 最高 100+ tok/s · Apache-2.0",
             "recommended": true,
             "files": [
                 {
@@ -326,7 +326,7 @@
             "temperature": 0.1,
             "top_p": 0.95,
             "top_k": 40,
-            "notes": "Rockchip RK3572 原生 NPU 视觉伴侣（MiniCPM-V-4.7-1B · W4A16 视觉编码 + W4 语言段 · rknn3-toolkit 1.1.0），独立运行于 /dev/rknpu3，不占用 RK1828 协处理器显存（支持与 :9375/:8087 三进程并发常驻）",
+            "notes": "RK3572 NPU 视觉伴侣（VLM）· 独立并行看图 · 不占 RK1828 显存",
             "recommended": false,
             "files": [
                 {
